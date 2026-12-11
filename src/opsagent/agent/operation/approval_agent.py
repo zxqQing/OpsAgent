@@ -8,6 +8,7 @@ from agentscope.message import UserMsg
 from agentscope.model import OpenAIChatModel
 
 from src.opsagent.prompt.SystemPrompt import APPROVAL_SYSTEM_PROMPT
+from src.opsagent.schemas.approval import ToolDecision
 
 
 async def approval_tool_call(toolcall: str) -> bool:
@@ -26,7 +27,7 @@ async def approval_tool_call(toolcall: str) -> bool:
             system_prompt=APPROVAL_SYSTEM_PROMPT,
             model=model,
         )
-        reply = await agent.reply(UserMsg(name="user", content=toolcall))
-    output = reply.get_text_content()
-    print(f"AI 审批模型输出: {output!r}", flush=True)
-    return output.strip().lower() in {"yes", "approve", "y"}
+        reply = await agent.reply(UserMsg(name="user", content=toolcall),structured_schema=ToolDecision)
+    decision=ToolDecision.model_validate(reply.structured_output)
+    print(f"AI 审批模型输出: {decision!r}", flush=True)
+    return decision.decision == "allow"

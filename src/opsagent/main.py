@@ -22,11 +22,12 @@ if _PROJECT_DIR not in sys.path:
 from opsagent.api.chat import router as chat_router
 from opsagent.api.project import router as project_router
 from opsagent.api.session import router as session_router
+from src.opsagent.runtime.dispatcher import chat_lifespan
 
 load_dotenv()
 
 
-app = FastAPI(title="OpsAgent")
+app = FastAPI(title="OpsAgent", lifespan=chat_lifespan)
 app.include_router(project_router)
 app.include_router(chat_router)
 app.include_router(session_router)

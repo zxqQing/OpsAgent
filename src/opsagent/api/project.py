@@ -2,9 +2,14 @@
 from fastapi import APIRouter, BackgroundTasks
 
 from src.opsagent.project import project_service
-from src.opsagent.schemas.project import CreateProjectRequest
+from src.opsagent.schemas.project import CreateProjectRequest, ProjectSummary
 
 router = APIRouter()
+
+
+@router.get("/projects")
+async def list_projects() -> list[ProjectSummary]:
+    return await project_service.list_projects()
 
 
 @router.post("/projects")

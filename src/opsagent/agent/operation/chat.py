@@ -1,227 +1,277 @@
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
-from contextlib import aclosing
-from datetime import datetime, timezone
+from contextlib import aclosing, nullcontext
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from agentscope.event import EventType, ReplyEndEvent, UserConfirmResultEvent
-from agentscope.message import Msg, UserMsg
+from agentscope.event import EventType, ReplyEndEvent, ExternalExecutionResultEvent
+from agentscope.message import UserMsg, ToolResultBlock, TextBlock, ToolResultState
+from agentscope.tool import AskUserMetadata, AskUserAnswer
 
-from src.opsagent.agent.operation.agent import ApprovalRequest, agent_loop, load_agent
+from src.opsagent.agent.operation.agent import ApprovalRequest, agent_loop, load_agent, ExternalRequest
 from src.opsagent.repositories import session_repository
-from src.opsagent.schemas.chat import ChatAccepted, ChatConflict, ChatRequest, MessageInput
-from src.opsagent.schemas.session import ChatTurn, PendingApproval, Session, SessionKey
+from src.opsagent.runtime.steering import release_steering_queue, get_steering_queue, find_steering_queue
+from src.opsagent.schemas.session import ApprovalRecord, SessionRun, ExternalRecord, ExternalAnswer
 from src.opsagent.session import session_service
-from src.opsagent.tools.redaction import redact_tool_input
+from src.opsagent.session.runtime_store import SessionStore
+from src.opsagent.tools.background_tools import (
+    BACKGROUND_PENDING_KEY,
+    BackgroundTools,
+    background_result_event,
+)
+from src.opsagent.tools.redaction import redact, redact_tool_input
 
 logger = logging.getLogger(__name__)
 
 APPROVAL_TIMEOUT_SECONDS = 300
+EXTERNAL_TIMEOUT_SECONDS = 300
 HEARTBEAT_SECONDS = 15
 
 
-async def _finish_expired_approval(key: SessionKey, session: Session) -> None:
-    try:
-        await session_service.finish_turn(key, session, session.saved_state or {}, "工具审批已超时，本轮诊断已结束。")
-    finally:
-        session.task = None
-        session_service.retire_when_idle(key, session)
+async def finish_turn(
+    store: SessionStore, run: SessionRun, state: dict | None = None, error: str | None = None,
+) -> None:
+    key = run.trigger.key
+    turn_id = run.turn.id
+    steering = find_steering_queue(key, turn_id)
+    lock = steering.lifecycle_lock if steering is not None else nullcontext()
+
+    async with lock:
+        completed_at = await store.finish(run, state, error)
+        if completed_at is not None:
+            await release_steering_queue(key, turn_id)
+
+    if completed_at is not None:
+        try:
+            await session_repository.touch_session(key, completed_at)
+        except Exception:
+            logger.exception("更新会话活动时间失败")
 
 
-def _expire_approval(key: SessionKey, session: Session, approval_id: str) -> None:
-    if session.approval is None or session.approval.id != approval_id:
-        return
-    session.approval.timeout.cancel()
-    session.approval = None
-    session.agent = None
-    session.task = asyncio.create_task(_finish_expired_approval(key, session))
-
-
-def _request_approval(key: SessionKey, session: Session, request: ApprovalRequest) -> None:
-    approval_id = str(uuid4())
-    timeout = asyncio.get_running_loop().call_later(
-        APPROVAL_TIMEOUT_SECONDS, _expire_approval, key, session, approval_id,
+async def park_approval(store: SessionStore, run: SessionRun, state: dict, request: ApprovalRequest) -> None:
+    approval = ApprovalRecord(
+        id=str(uuid4()), reply_id=request.reply_id, calls=request.calls,
+        ai_decisions=request.ai_decisions,
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=APPROVAL_TIMEOUT_SECONDS),
     )
-    session.approval = PendingApproval(approval_id, request, timeout)
-    session_service.publish_event(session, "REQUIRE_USER_CONFIRM", {
-        "approval_id": approval_id,
-        "reply_id": request.reply_id,
+    await store.park(run, state, approval, {
+        "approval_id": approval.id,
+        "reply_id": approval.reply_id,
         "tool_calls": [
             {"id": call.id, "name": call.name, "input": redact_tool_input(call.input)}
-            for call in request.tool_calls
+            for call in approval.human_calls
         ],
     })
 
 
-async def _run(key: SessionKey, session: Session, input_event: Msg | UserConfirmResultEvent) -> None:
-    """在后台执行一轮 agent，把事件写进会话缓冲，而不是直接写给某个 HTTP 连接。
-    输入有两种：
-    - 普通用户消息：首次执行时从 Redis 恢复状态并构建 Agent。
-    - 审批结果：复用会话里保留的 Agent，从上次中断处继续执行。
-    结束方式有三种：
-    - 遇到需要人工审批：登记挂起审批后直接返回，等待下一次提交唤醒。
-    - 正常结束：保存状态并发布 done；未正常完成则发布 chat_error。
-    - 异常：记录日志并发布 chat_error，避免后台任务静默失败。
-    """
-    try:
-        # 审批续跑时复用上一段保留的 Agent；新一轮则从 Redis 恢复状态后构建。
-        agent = session.agent
-        if agent is None:
-            saved_state = await session_service.load_session_state(*key) or {}
-            agent = await load_agent(*key, saved_state)
-            session.saved_state = saved_state
-            session.agent = agent
+async def park_external(store: SessionStore, run: SessionRun, state: dict, request: ExternalRequest) -> None:
+    external = ExternalRecord(
+        id=str(uuid4()), reply_id=request.reply_id, calls=request.calls,
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=EXTERNAL_TIMEOUT_SECONDS),
+    )
+    await store.park(run, state, external, {
+        "external_id": external.id,
+        "reply_id": external.reply_id,
+        "tool_calls": [{"id": call.id, "name": call.name, "input": call.input} for call in external.calls],
+    })
 
-        # 记录本轮最后一条结束事件，用于判断是否正常完成。
+
+def _answers_text(answers: list[ExternalAnswer]) -> str:
+    """把结构化答案拼成给模型阅读的纯文本。"""
+    lines: list[str] = []
+    for answer in answers:
+        choice = answer.other or "、".join(answer.selected)
+        lines.append(f"问题：{answer.question}\n回答：{choice}")
+    return "\n\n".join(lines)
+
+
+def _external_result(external: ExternalRecord) -> ExternalExecutionResultEvent:
+    """把持久化的用户答案还原成 SDK 的外部执行结果事件。
+
+    每个工具调用对应一个 ToolResultBlock：
+      - output 给模型读，是可读的问答文本；
+      - metadata 给程序分支用，必须符合 AskUserMetadata，否则 SDK 会拒绝恢复。
+    """
+    # 按 call_id 分组，避免依赖 calls 与 answers 的存储顺序
+    groups = {group.call_id: group.answers for group in external.answers or []}
+    return ExternalExecutionResultEvent(
+        reply_id=external.reply_id,
+        execution_results=[
+            ToolResultBlock(
+                id=call.id,
+                name=call.name,
+                output=[TextBlock(text=_answers_text(groups[call.id]))],
+                state=ToolResultState.SUCCESS,
+                metadata=AskUserMetadata(
+                    answers=[
+                        AskUserAnswer(
+                            question=answer.question,
+                            selected=answer.selected,
+                            other=answer.other,
+                        )
+                        for answer in groups[call.id]
+                    ],
+                ).model_dump(),
+            )
+            for call in external.calls
+        ],
+    )
+
+
+async def run_session(
+    store: SessionStore,
+    run: SessionRun,
+    *,
+    background_tools: BackgroundTools | None = None,
+) -> None:
+    """驱动一个已认领的触发器，直到下一个可持久化的阻塞点。
+
+    一次调用只推进一轮：载入/恢复 Agent → 调用 agent_loop → 逐条落库事件，
+    然后在阻塞点退出：
+      - 遇到工具审批请求 → park 挂起为 waiting_approval，等人工处理；
+      - 正常或异常结束 → finish 归档本轮并释放会话。
+
+    参数:
+        store: 运行时存储，负责读状态、写事件、挂起与归档
+        run: 本次认领到的轮次（其触发器已置为 running）
+        background_tools: 可选的 SDK 后台任务工具，供子 agent 委派使用
+    """
+    trigger = run.trigger
+    # 特殊分支：审批超时恢复。
+    # claim() 在审批过期后会把触发器切成 kind="resume" 且 confirmed=None，
+    # 表示"无人决策、审批已失效"，此时不能再按同意/拒绝继续执行
+    approval_expired = trigger.kind == "resume" and trigger.confirmed is None
+    external_expired = trigger.kind == "external" and run.external is not None and run.external.answers is None
+    if approval_expired or external_expired:
+        # 从挂起快照中取出尚未完成的后台任务，这些任务可能仍在 SDK 侧运行
+        pending = (run.agent_state or {}).get("middle_context", {}).get(
+            BACKGROUND_PENDING_KEY, {},
+        )
+        # 逐个取消后台任务，并补写 cancelled 结果事件，保证事件流前后完整
+        for call_id, item in pending.items():
+            if background_tools is not None:
+                background_tools.manager.cancel_task(item["task_id"])
+            event = background_result_event(call_id, item, "cancelled")
+            await store.append_event(run, event.type, event.model_dump(mode="json"))
+        # 直接以错误终态结束本轮，不恢复 Agent
+        error = "等待用户回答已超时，本轮诊断已结束。" if external_expired else "工具审批已超时，本轮诊断已结束。"
+        await finish_turn(store, run, error=error)
+        return
+
+    try:
+        steering = get_steering_queue(trigger.key, run.turn.id)
+        # ===== 第一步：按触发类型准备 Agent 与本次输入 =====
+        if trigger.kind == "message":
+            # 新问题：先确保会话记录存在，并从持久化状态载入历史上下文
+            await session_repository.upsert_session(
+                trigger.key, session_service.session_title(run.turn.question),
+                run.turn.created_at, run.turn.created_at,
+            )
+            # 加载上下文
+            state = await session_service.load_session_state(*trigger.key, redis=store.redis)
+            agent = await load_agent(*trigger.key, state,steering=steering,background_tools=background_tools)
+            input_event = UserMsg(name="user", content=run.turn.question)
+        elif trigger.kind == "external":
+            external = run.external
+            if external is None or run.agent_state is None:
+                raise ValueError("诊断缺少外部恢复快照")
+            agent = await load_agent(
+                *trigger.key, run.agent_state, steering=steering, resume=True, background_tools=background_tools,
+            )
+            input_event = _external_result(external)
+        else:
+            # 审批恢复：必须带上 park() 时保存的快照与审批记录，否则无法续跑
+            approval = run.approval
+            if approval is None or run.agent_state is None:
+                raise ValueError("诊断缺少审批恢复快照")
+            # resume=True 表示按"恢复模式"重建 Agent，保留挂起前的上下文
+            agent = await load_agent(
+                *trigger.key, run.agent_state,steering=steering, resume=True, background_tools=background_tools,
+            )
+            # 把用户决策包装成审批结果，作为恢复后 Agent 的输入事件  UserConfirmResultEvent
+            input_event = ApprovalRequest(approval.reply_id, approval.calls, approval.ai_decisions).resolve(
+                trigger.confirmed,
+            )
+
+        # ===== 第二步：运行 Agent，逐条消费并落库事件 =====
         end_event: ReplyEndEvent | None = None
-        # 记录审批请求，一旦出现就中止本轮，转交人工处理。
         approval_request: ApprovalRequest | None = None
+        external_request: ExternalRequest | None = None
+        # aclosing 保证中途 break 或异常时正确关闭异步生成器，避免资源泄漏
         async with aclosing(agent_loop(agent, input_event)) as events:
             async for event in events:
+                # 遇到工具审批请求：先把 Agent 状态挂起等人工确认，本轮不再消费后续事件
                 if isinstance(event, ApprovalRequest):
-                    # 需要人工审批：跳出消费循环，稍后登记挂起状态。
                     approval_request = event
                     break
-                # 工具参数增量和 SDK 自己的确认结果不转发：
-                # 前者可能在流式分片里暴露未脱敏参数，后者由提交接口统一发布。
+                if isinstance(event,ExternalRequest):
+                    external_request = event
+                    break
+                # 这两类事件不对外推送：增量工具调用与用户确认结果由前端/审批流自行处理
                 if event.type in (EventType.TOOL_CALL_DELTA, EventType.USER_CONFIRM_RESULT):
                     continue
-                # 结束事件既要转发给前端，也要保留在本地用于判断结束原因。
+                # 记录结束事件，用于最终判断本轮是否正常完成
                 if isinstance(event, ReplyEndEvent):
                     end_event = event
-                # 其余事件写入会话缓冲，由 SSE 订阅者按游标读取。
-                session_service.publish_event(session, event.type, event.model_dump(mode="json"))
+                data = event.model_dump(mode="json")
+                # 落库前脱敏：工具输出增量、结果元数据、提示块可能包含敏感信息
+                if event.type == EventType.TOOL_RESULT_TEXT_DELTA:
+                    data["delta"] = redact(data["delta"])
+                elif event.type == EventType.TOOL_RESULT_END:
+                    data["metadata"] = redact(data.get("metadata", {}))
+                elif event.type == EventType.HINT_BLOCK:
+                    data["hint"] = redact(data["hint"])
+                # 写入事件流并分配自增游标，供 SSE 实时推送与断线回放
+                await store.append_event(run, event.type, data)
 
-        # 需要审批：登记审批单和超时定时器后结束本轮任务，Agent 实例保留在会话里。
+        # ===== 第三步：处理阻塞点 =====
+        # 有审批请求：保存 Agent 快照与待确认调用，转入 waiting_approval 后退出
         if approval_request is not None:
-            _request_approval(key, session, approval_request)
+            await park_approval(store, run, agent.state.model_dump(mode="json"), approval_request)
             return
-
+        if external_request is not None:
+            await park_external(store, run, agent.state.model_dump(mode="json"),external_request)
+            return
+        # 无审批请求：根据结束事件判断本轮是否正常完成
         error = None
-        if end_event and end_event.finished_reason != "completed":
+        if end_event is None or end_event.finished_reason != "completed":
             error = (
                 "诊断达到步骤上限，已保留收到的内容。"
-                if end_event.finished_reason == "exceed_max_iters"
+                if end_event is not None and end_event.finished_reason == "exceed_max_iters"
                 else "诊断未完成，已保留收到的内容。"
             )
-        await session_service.finish_turn(key, session, agent.state.model_dump(mode="json", exclude={"permission_context"}), error)
+        # 只有正常完成才保存 Agent 状态供下一轮续跑；
+        # 排除 permission_context，避免一次性工具授权跨轮次残留
+        state = agent.state.model_dump(mode="json", exclude={"permission_context"}) if error is None else None
     except Exception:
-        # 后台任务的异常没人接收，这里兜底转成事件，避免任务静默消失。
+        # 任何未预期异常都兜底成错误终态，避免会话永久卡在 running
         logger.exception("项目诊断失败")
-        await session_service.finish_turn(key, session, session.saved_state or {}, "项目诊断失败")
-    finally:
-        # 无论成功失败都要释放任务占位，否则会话会一直被判定为“正在执行”。
-        session.task = None
-        # 没有挂起审批时释放 Agent；有审批则保留，供续跑复用。
-        if session.approval is None:
-            session.agent = None
-        # 尝试回收空闲会话：还有订阅者或历史事件时会延迟保留。
-        session_service.retire_when_idle(key, session)
+        await finish_turn(store, run, error="项目诊断失败")
+        return
 
-# 受理一条会话命令：启动新一轮诊断，或提交一次审批决定
-async def submit_chat(request: ChatRequest) -> ChatAccepted:
-    key = (request.project_id, request.session_id)
-    session = session_service.get_live_session(key)
-    # 普通问题
-    if isinstance(request.input, MessageInput):
-        if session is None:
-            # 取（或创建）进程内`Session`
-            session = session_service.get_or_create_session(key)
-        if session.submit_lock.locked() or session.task is not None or session.approval is not None:
-            raise ChatConflict("此会话已有诊断在进行中。")
-        try:
-            async with session.submit_lock: # 进入时加锁 退出：解锁
-                # 取消定时回收进程内会话缓存对象
-                session_service.cancel_cleanup(session)
-                # 本轮对话的记录对象
-                turn = ChatTurn(
-                    id=str(uuid4()), question=request.input.text, created_at=datetime.now(timezone.utc),
-                )
-                input_event = UserMsg(name="user", content=turn.question)
-                # 插入数据库第一次提交时，插入会话记录，保存标题和创建时间。
-                # 后续提交时，更新已有记录的 updated_at，标题和创建时间保留首次写入的值。
-                await session_repository.upsert_session(
-                    key, session_service.session_title(turn.question), turn.created_at, turn.created_at,
-                )
-                # 把轮次挂到会话上，再把执行交给后台任务
-                session.turn = turn
-                session.task = asyncio.create_task(_run(key, session, input_event))
-                return ChatAccepted(after=session.cursor)
-        finally:
-            # 提交动作结束（无论成败）后，重新评估这个会话该不该回收
-            session_service.retire_when_idle(key, session)
-    # 审批请求 已经存在session,从内存中读取
-    else:
-        # 获取当前的审批 条件为真时返回session.approva 为假时返回None
-        approval = session.approval if session is not None else None
-        # 判断是否过期 超时兜底检查
-        if session is None or approval is None or approval.id != request.input.approval_id:
-            raise ChatConflict("该审批已处理或失效。")
-        if asyncio.get_running_loop().time() >= approval.timeout.when():
-            _expire_approval(key, session, approval.id)
-            raise ChatConflict("该审批已处理或失效。")
-        # 把人工决定翻译成 agent 可消费的确认结果：
-        # AI 初审已放行的调用保持放行，人工决定只覆盖本次待审的那批调用。
-        input_event = approval.request.resolve(request.input.confirmed)
-        # 取消超时定时器，避免稍后再次触发超时清理。
-        approval.timeout.cancel()
-        # 清空挂起审批，让会话恢复为可继续提交的状态。
-        session.approval = None
-        # 先记录游标再发布结果：客户端从这个位置开始读，顺序反过来会跳过下面这条审批结果事件。
-        after = session.cursor
-        # 立即广播审批结果，让前端关闭弹窗并更新工具状态；这里只广播决定，真正的工具执行由随后启动的续跑任务完成。
-        session_service.publish_event(session, "USER_CONFIRM_RESULT", {
-            # 审批单 id，前端用它匹配并关闭对应的弹窗。
-            "approval_id": approval.id,
-            # 所属回复 id，前端用它定位到具体那一轮消息。
-            "reply_id": approval.request.reply_id,
-            # 逐个工具调用给出最终结论。
-            "confirm_results": [
-                # 一次点击对这批待审调用统一放行或统一拒绝。
-                {"tool_call_id": call.id, "confirmed": request.input.confirmed}
-                for call in approval.request.tool_calls
-            ],
-        })
-
-    session_service.cancel_cleanup(session)
-    session.task = asyncio.create_task(_run(key, session, input_event))
-    return ChatAccepted(after=after)
+    # 正常路径收尾：归档本轮事件、写终态事件并释放会话占位
+    await finish_turn(store, run, state, error)
 
 
 def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def stream_events(project_id: str, session_id: str, after: int) -> AsyncIterator[str]:
-    """回放指定游标之后的聊天事件，再持续推送新事件和心跳。"""
-    key = (project_id.strip(), session_id.strip())
-    # 允许客户端先订阅，再提交诊断请求。
-    session = session_service.get_or_create_session(key)
-    session_service.cancel_cleanup(session)
-    session.subscribers += 1
-    try:
-        yield ": connected\n\n"
-        while True:
-            if (session.events and after < session.events[0][0] - 1) or after > session.cursor:
-                yield _sse("chat_error", {"message": "会话事件已过期，无法继续回放。"})
+async def stream_events(store: SessionStore, project_id: str, session_id: str, after: int) -> AsyncIterator[str]:
+    key = project_id.strip(), session_id.strip()
+    expired = _sse("chat_error", {"message": "会话事件已过期，无法继续回放。"})
+    yield ": connected\n\n"
+    while True:
+        if after > await store.cursor(key):
+            yield expired
+            return
+        events = await store.read_events(key, after, max(1, int(HEARTBEAT_SECONDS * 1000)))
+        if not events:
+            yield ": heartbeat\n\n"
+        for event in events:
+            if int(event.id) != after + 1:
+                yield expired
                 return
-
-            if after < session.cursor:
-                pending = []
-                for cursor, event in reversed(session.events):
-                    if cursor <= after:
-                        break
-                    pending.append((cursor, event))
-                for after, event in reversed(pending):
-                    yield f"id: {after}\n{_sse(event.name, event.data)}"
-                continue
-
-            try:
-                await asyncio.wait_for(session.changed.wait(), timeout=HEARTBEAT_SECONDS)
-            except TimeoutError:
-                yield ": heartbeat\n\n"
-    finally:
-        session.subscribers -= 1
-        session_service.retire_when_idle(key, session)
+            after = int(event.id)
+            yield f"id: {after}\n{_sse(event.name, event.data)}"

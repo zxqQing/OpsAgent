@@ -5,7 +5,11 @@ from uuid import uuid4
 from src.opsagent.graphs.exploration.context import DiscoveryContext
 from src.opsagent.graphs.exploration.graph import graph
 from src.opsagent.repositories import project_repository
-from src.opsagent.schemas.project import ConnectionRequest, CreateProjectRequest
+from src.opsagent.schemas.project import ConnectionRequest, CreateProjectRequest, ProjectSummary
+
+
+async def list_projects() -> list[ProjectSummary]:
+    return await project_repository.list_projects()
 
 
 async def create_project(request: CreateProjectRequest) -> dict[str, str]:

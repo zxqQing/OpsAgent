@@ -55,6 +55,11 @@ class Project(Base):
         onupdate=func.now()
     )
 
+class ProjectSummary(BaseModel):
+    project_id: str
+    name: str
+
+
 class ConnectionRequest(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)

@@ -2,15 +2,22 @@ import asyncio
 import json
 import socket
 import time
-from fnmatch import fnmatchcase
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from agentscope.agent import Agent
-from agentscope.message import TextBlock, ToolCallBlock
+from agentscope.app._manager import BackgroundTaskManager
+from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
+from agentscope.app.middleware import InboxMiddleware
+from agentscope.event import ReplyEndEvent, ToolResultEndEvent
+from agentscope.message import HintBlock, TextBlock, ToolCallBlock
+from agentscope.middleware import SteeringMiddleware
 from agentscope.model import ChatResponse
-from agentscope.tool import FunctionTool, Toolkit
+from agentscope.state import AgentState
+from agentscope.tool import AskUser, FunctionTool, Toolkit
 from fastapi import FastAPI
 import httpx
 import pytest
@@ -19,14 +26,32 @@ import uvicorn
 from src.opsagent.agent.operation import agent as operation, approval_agent, chat as chat_service
 from src.opsagent.api import chat as chat_api
 from src.opsagent.api import session as session_api
+from src.opsagent.bus.message_bus import MessageBus
 from src.opsagent.repositories import session_repository
+from src.opsagent.runtime import dispatcher
 from src.opsagent.schemas.chat import ChatConflict, ChatRequest
-from src.opsagent.schemas.session import SessionSummary
+from src.opsagent.schemas.session import ChatTurn, SessionRun, SessionSummary, Trigger
 from src.opsagent.session import session_service
+from src.opsagent.session.runtime_store import history_key
+from src.opsagent.tools.background_tools import (
+    BACKGROUND_PENDING_KEY,
+    BackgroundTools,
+    WaitForBackgroundToolsMiddleware,
+)
 
 
 SESSION = {"project_id": "project", "session_id": "session"}
 STREAM_URL = "/chat/sessions/session/stream"
+ASK_QUESTIONS = [
+    {
+        "header": "范围", "question": "先检查哪一项？",
+        "options": [{"label": "日志", "description": "找启动错误"}, {"label": "配置", "description": "检查环境"}],
+    },
+    {
+        "header": "输出", "question": "需要哪些输出？", "multi_select": True,
+        "options": [{"label": "摘要", "description": "简明结论"}, {"label": "详情", "description": "更多上下文"}],
+    },
+]
 
 
 def send_message(client, text="排查 search 容器"):
@@ -49,25 +74,17 @@ def confirm(client, approval_id, confirmed, **session):
 
 
 @pytest.fixture
-def chat_client(monkeypatch):
-    monkeypatch.setattr(session_service, "_sessions", {})
-    records = {}
-
-    def save(key, value, **_options):
-        records[key] = value
-
-    async def scan_iter(match, **_options):
-        for key in records:
-            if fnmatchcase(key, match):
-                yield key
-
-    redis = SimpleNamespace(
-        records=records,
-        get=AsyncMock(side_effect=records.get),
-        set=AsyncMock(side_effect=save),
-        scan_iter=scan_iter,
+def redis_backend(monkeypatch):
+    fakeredis = pytest.importorskip("fakeredis")
+    server = fakeredis.FakeServer()
+    monkeypatch.setattr(
+        session_service, "get_redis_client", lambda: fakeredis.FakeAsyncRedis(server=server, decode_responses=True),
     )
-    monkeypatch.setattr(session_service, "get_redis_client", lambda: redis)
+    return fakeredis.FakeRedis(server=server, decode_responses=True)
+
+
+@pytest.fixture
+def chat_harness(monkeypatch, redis_backend):
     summaries = {}
 
     async def upsert(key, title, created_at, updated_at):
@@ -108,12 +125,20 @@ def chat_client(monkeypatch):
                 turn_messages.append(message)
             results = [block for message in turn_messages for block in message.get_content_blocks("tool_result")]
             question = turn_messages[0].get_text_content()
-            if len(results) >= (2 if question in {"连续审批", "同批审批"} else 1):
-                return ChatResponse(content=[TextBlock(text="诊断已继续")], is_last=True)
             call = ToolCallBlock(
                 id=f"read-log-{len(results)}", name="ReadLog",
                 input='{"service":"search","token":"fixture-token"}',
             )
+            if question in {"询问用户", "询问并审批"}:
+                if results:
+                    ask_result = next(result for result in results if result.id == "ask-user")
+                    assert ask_result.metadata["answers"][0]["other"] == "先核对依赖"
+                    assert ask_result.metadata["answers"][1]["selected"] == ["摘要", "详情"]
+                    return ChatResponse(content=[TextBlock(text="已根据答复继续诊断")], is_last=True)
+                ask = ToolCallBlock(id="ask-user", name="AskUser", input=json.dumps({"questions": ASK_QUESTIONS}))
+                return ChatResponse(content=[ask, call] if question == "询问并审批" else [ask], is_last=True)
+            if len(results) >= (2 if question in {"连续审批", "同批审批"} else 1):
+                return ChatResponse(content=[TextBlock(text="诊断已继续")], is_last=True)
             if question == "同批审批" and not results:
                 other = ToolCallBlock(
                     id="read-other-log", name="ReadLog",
@@ -127,39 +152,53 @@ def chat_client(monkeypatch):
         executed.append("read-log" if service == "search" else "read-other-log")
         return "测试日志"
 
-    def build_agent(state, _profile):
+    def build_agent(state, _profile, *, steering, background_tools=None):
         return Agent(
             name="Agent",
             system_prompt="Local diagnostic fixture.",
             state=state,
             model=FixtureModel(),
-            toolkit=Toolkit(tools=[FunctionTool(read_log, name="ReadLog", description="Read a fixture log.")]),
+            toolkit=Toolkit(tools=[AskUser(), FunctionTool(read_log, name="ReadLog", description="Read a fixture log.")]),
+            middlewares=[SteeringMiddleware(steering)],
         )
 
     monkeypatch.setattr(operation, "_build_agent", build_agent)
-    app = FastAPI()
-    app.include_router(chat_api.router)
-    app.include_router(session_api.router)
+    monkeypatch.setattr(dispatcher, "SCAN_INTERVAL_SECONDS", 0.05)
 
-    # TestClient buffers the response. A real socket lets us approve while the session SSE is still open.
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", access_log=False, timeout_graceful_shutdown=2))
-        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 5
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert server.started
-            with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client:
-                yield client, redis, executed
-        finally:
-            server.should_exit = True
-            thread.join(timeout=5)
-            assert not thread.is_alive()
+    @contextmanager
+    def serve():
+        app = FastAPI(lifespan=dispatcher.chat_lifespan)
+        app.include_router(chat_api.router)
+        app.include_router(session_api.router)
+        # A real socket lets the test approve while the SSE response is still open.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            config = uvicorn.Config(app, access_log=False, timeout_graceful_shutdown=2, loop="asyncio")
+            server = uvicorn.Server(config)
+            thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert server.started
+                with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client:
+                    yield client
+            finally:
+                server.should_exit = True
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+
+    return serve, redis_backend, executed
+
+
+@pytest.fixture
+def chat_client(chat_harness):
+    serve, redis, executed = chat_harness
+    with serve() as client:
+        yield client, redis, executed
 
 
 def read_frames(response, cursor=None):
@@ -191,6 +230,55 @@ def next_approval(frames):
     pytest.fail("未收到待审核事件")
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_ask_user_validates_answers_and_resumes_same_turn(chat_client, mixed):
+    client, _, executed = chat_client
+    with start_session(client, "询问并审批" if mixed else "询问用户") as response:
+        frames = read_frames(response)
+        waiting = next((data for name, data in frames if name == "REQUIRE_EXTERNAL_EXECUTION"), None)
+        assert waiting is not None
+        assert operation.approval_tool_call.await_count == 0
+        assert [call["id"] for call in waiting["tool_calls"]] == ["ask-user"]
+        detail = client.get("/sessions/session", params={"project_id": "project"}).json()
+        assert detail["active_turn_id"] == detail["turns"][-1]["id"]
+        assert detail["turns"][-1]["events"][-1]["name"] == "REQUIRE_EXTERNAL_EXECUTION"
+
+        def submit(answers):
+            return client.post("/chat/", json={**SESSION, "input": {
+                "type": "external", "external_id": waiting["external_id"],
+                "answers": [{"call_id": "ask-user", "answers": answers}],
+            }})
+
+        answers = [
+            {"question": ASK_QUESTIONS[0]["question"], "other": "先核对依赖"},
+            {"question": ASK_QUESTIONS[1]["question"], "selected": ["摘要", "详情"]},
+        ]
+        assert submit(answers[:1]).status_code == 409
+        assert submit([answers[0], {**answers[1], "selected": ["无效项"]}]).status_code == 409
+        assert submit(answers[::-1]).status_code == 202
+        assert submit(answers).status_code == 409
+        name, result = next(frames)
+        assert name == "EXTERNAL_EXECUTION_RESULT"
+        assert result["reply_id"] == waiting["reply_id"]
+        if mixed:
+            approval = next_approval(frames)
+            assert confirm(client, approval["approval_id"], True).status_code == 202
+        remaining = list(frames)
+    assert remaining[-1] == ("done", {})
+    assert executed == (["read-log"] if mixed else [])
+
+
+def test_ask_user_timeout_finishes_turn(chat_client, monkeypatch):
+    client, _, _ = chat_client
+    monkeypatch.setattr(chat_service, "EXTERNAL_TIMEOUT_SECONDS", 0)
+    with start_session(client, "询问用户") as response:
+        frames = list(read_frames(response))
+    assert any(name == "REQUIRE_EXTERNAL_EXECUTION" for name, _ in frames)
+    assert frames[-1] == ("chat_error", {"message": "等待用户回答已超时，本轮诊断已结束。"})
+    detail = client.get("/sessions/session", params={"project_id": "project"}).json()
+    assert detail["active_turn_id"] is None
+
+
 @pytest.mark.parametrize(("confirmed", "ai_error"), [(True, None), (False, None), (True, RuntimeError)])
 def test_approval_continues_on_session_stream(chat_client, confirmed, ai_error):
     client, redis, executed = chat_client
@@ -203,7 +291,7 @@ def test_approval_continues_on_session_stream(chat_client, confirmed, ai_error):
         operation.approval_tool_call.assert_awaited_once()
         assert approval["tool_calls"][0]["input"]["token"] == "[已脱敏]"
         assert executed == []
-        redis.set.assert_not_awaited()
+        assert redis.get(history_key(("project", "session"))) is None
         assert send_message(client).status_code == 409
 
         approval_id = approval["approval_id"]
@@ -215,6 +303,10 @@ def test_approval_continues_on_session_stream(chat_client, confirmed, ai_error):
 
         remaining = list(frames)
     result = next(data for name, data in remaining if name == "USER_CONFIRM_RESULT")
+    assert any(
+        name == "CUSTOM" and data["name"] == "steering_open" and data["value"]["reply_id"] == approval["reply_id"]
+        for name, data in remaining
+    )
     assert result["approval_id"] == approval["approval_id"]
     assert result["reply_id"] == approval["reply_id"]
     assert result["confirm_results"] == [{"tool_call_id": "read-log-0", "confirmed": confirmed}]
@@ -226,7 +318,8 @@ def test_approval_continues_on_session_stream(chat_client, confirmed, ai_error):
     assert final_text == "诊断已继续"
     assert remaining[-1] == ("done", {})
     assert executed == (["read-log"] if confirmed else [])
-    redis.set.assert_awaited_once()
+    saved = json.loads(redis.get(history_key(("project", "session"))))
+    assert len(saved["chat_turns"]) == 1
 
 
 def test_two_approvals_use_distinct_decisions_on_one_stream(chat_client):
@@ -258,7 +351,7 @@ def test_expired_approval_never_executes(chat_client, monkeypatch):
     assert "已超时" in remaining[-1][1]["message"]
     assert confirm(client, approval["approval_id"], True).status_code == 409
     assert executed == []
-    saved = json.loads(redis.records["opsagent:session:project:session"])
+    saved = json.loads(redis.get(history_key(("project", "session"))))
     assert not saved.get("context")
     assert saved["chat_turns"][0]["events"][-1]["name"] == "chat_error"
 
@@ -273,7 +366,7 @@ def test_approval_can_resume_while_sse_is_disconnected(chat_client):
 
     assert send_message(client).status_code == 409
     assert executed == []
-    redis.set.assert_not_awaited()
+    assert redis.get(history_key(("project", "session"))) is None
     params = {"project_id": SESSION["project_id"]}
     assert client.get("/sessions", params=params).json()[0]["session_id"] == SESSION["session_id"]
     snapshot = client.get("/sessions/session", params=params).json()
@@ -291,7 +384,252 @@ def test_approval_can_resume_while_sse_is_disconnected(chat_client):
     assert remaining[0][0] == "USER_CONFIRM_RESULT"
     assert remaining[-1] == ("done", {})
     assert executed == ["read-log"]
-    redis.set.assert_awaited_once()
+
+
+def test_dispatcher_recovers_queued_input_and_approval_after_restart(chat_harness):
+    serve, redis, executed = chat_harness
+    key = SESSION["project_id"], SESSION["session_id"]
+
+    async def accept_without_dispatcher():
+        return await session_service.get_session_store().enqueue_message(key, "重启后继续诊断")
+
+    after = asyncio.run(accept_without_dispatcher())
+    cursor = []
+    params = {"project_id": SESSION["project_id"], "after": after}
+    with serve() as client, client.stream("GET", STREAM_URL, params=params) as response:
+        approval = next_approval(read_frames(response, cursor))
+        assert executed == []
+    assert redis.get(history_key(key)) is None
+
+    with serve() as client:
+        detail = client.get("/sessions/session", params=params).json()
+        assert detail["active_turn_id"] == detail["turns"][0]["id"]
+        assert detail["after"] == int(cursor[0])
+        accepted = confirm(client, approval["approval_id"], True)
+        assert accepted.status_code == 202
+        assert accepted.json()["after"] == int(cursor[0])
+        assert confirm(client, approval["approval_id"], True).status_code == 409
+        with client.stream("GET", STREAM_URL, params=params, headers={"Last-Event-ID": cursor[0]}) as response:
+            remaining = list(read_frames(response, cursor))
+        assert remaining[0][0] == "USER_CONFIRM_RESULT"
+        assert remaining[-1] == ("done", {})
+        assert executed == ["read-log"]
+    assert json.loads(redis.get(history_key(key)))["chat_turns"][0]["events"][-1]["id"] == cursor[0]
+
+
+@pytest.mark.asyncio
+async def test_steering_http_input_reaches_next_model_call(monkeypatch):
+    app = FastAPI()
+    app.include_router(chat_api.router)
+    store = AsyncMock()
+    store.redis = None
+    store.finish.return_value = datetime.now(timezone.utc)
+    model_hints = []
+    text = "优先检查配置加载失败"
+    payload = {**SESSION, "reply_id": "", "text": text}
+    steering_id = None
+
+    class SteeringFixtureModel:
+        model = "steering-fixture"
+        context_size = 32768
+        formatter = SimpleNamespace(supported_input_media_types={"text"})
+
+        async def count_tokens(self, messages, tools=None, **_kwargs):
+            return 100
+
+        async def __call__(self, messages, **_kwargs):
+            nonlocal steering_id
+            model_hints.append([
+                block for message in messages for block in message.get_content_blocks("hint")
+                if block.source == "steering"
+            ])
+            if len(model_hints) == 1:
+                payload["reply_id"] = next(
+                    call.args[2]["reply_id"]
+                    for call in store.append_event.await_args_list if call.args[1] == "REPLY_START"
+                )
+                for change in ({"project_id": "other"}, {"reply_id": "old"}):
+                    conflict = await client.post("/chat/steer", json={**payload, **change})
+                    assert conflict.status_code == 409
+                invalid = await client.post("/chat/steer", json={**payload, "text": " "})
+                assert invalid.status_code == 422
+                accepted = await client.post("/chat/steer", json=payload)
+                assert accepted.status_code == 202
+                steering_id = accepted.json()["steering_id"]
+            return ChatResponse(content=[TextBlock(text="诊断回复")], is_last=True)
+
+    monkeypatch.setenv("ZHIPU_API_KEY", "fixture")
+    monkeypatch.setattr(operation, "OpenAIChatModel", lambda **kwargs: SteeringFixtureModel())
+    monkeypatch.setattr(
+        operation.project_repository, "get_by_id",
+        AsyncMock(return_value=SimpleNamespace(environment_type="LOCAL", profile=None)),
+    )
+    monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
+    monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
+    monkeypatch.setattr(session_service, "load_session_state", AsyncMock(return_value=None))
+    run = SessionRun(
+        trigger=Trigger(id="trigger", kind="message", turn_id="turn", **SESSION),
+        turn=ChatTurn(id="turn", question="排查启动失败", created_at=datetime.now(timezone.utc)),
+        after=0,
+        phase="running",
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await chat_service.run_session(store, run)
+        assert (await client.post("/chat/steer", json=payload)).status_code == 409
+
+    assert len(model_hints) == 2 and not model_hints[0]
+    hint, = model_hints[1]
+    assert hint.id == f"{steering_id}:0"
+    assert hint.hint[0].text == text
+    injected, = [
+        data for _, name, data in (call.args for call in store.append_event.await_args_list)
+        if name == "HINT_BLOCK" and data["source"] == "steering"
+    ]
+    assert (injected["reply_id"], injected["block_id"]) == (payload["reply_id"], hint.id)
+    assert store.finish.await_args.args[-1] is None
+
+
+@pytest.mark.asyncio
+async def test_background_tool_result_reaches_agent_before_turn_finishes(monkeypatch):
+    model_replies = []
+
+    class BackgroundFixtureModel:
+        model = "background-fixture"
+        context_size = 32768
+        formatter = SimpleNamespace(supported_input_media_types={"text"})
+
+        async def count_tokens(self, messages, tools=None, **_kwargs):
+            return 100
+
+        async def __call__(self, messages, **_kwargs):
+            if not model_replies:
+                model_replies.append("tool")
+                call = ToolCallBlock(id="sleep-call", name="SleepTest", input="{}")
+                return ChatResponse(content=[call], is_last=True)
+
+            hints = [block for message in messages for block in message.get_content_blocks("hint")]
+            has_result = any("睡眠测试完成" in str(block.hint) for block in hints)
+            text = "后台结果已收到" if has_result else "后台任务已提交"
+            model_replies.append(text)
+            return ChatResponse(content=[TextBlock(text=text)], is_last=True)
+
+    monkeypatch.setenv("ZHIPU_API_KEY", "fixture")
+    monkeypatch.setattr(operation, "OpenAIChatModel", lambda **kwargs: BackgroundFixtureModel())
+    monkeypatch.setattr(operation, "approval_tool_call", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        operation.project_repository,
+        "get_by_id",
+        AsyncMock(return_value=SimpleNamespace(id="project", environment_type="LOCAL", profile=None)),
+    )
+    monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
+    monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
+    monkeypatch.setattr(session_service, "load_session_state", AsyncMock(return_value=None))
+    calls = AsyncMock()
+    calls.redis = None
+    calls.finish.return_value = datetime.now(timezone.utc)
+    run = SessionRun(
+        trigger=Trigger(id="trigger", kind="message", turn_id="turn", **SESSION),
+        turn=ChatTurn(id="turn", question="测试后台工具", created_at=datetime.now(timezone.utc)),
+        after=0,
+        phase="running",
+    )
+    async with InMemoryMessageBus() as bus, BackgroundTaskManager(message_bus=bus) as manager:
+        await chat_service.run_session(calls, run, background_tools=BackgroundTools(bus, manager))
+
+    events = [(call.args[1], call.args[2]) for call in calls.append_event.await_args_list]
+    tool_results = [data for name, data in events if name == "TOOL_RESULT_END"]
+    assert [result["metadata"]["tool_state"] for result in tool_results] == ["running", "completed"]
+    assert tool_results[0]["reply_id"] == tool_results[1]["reply_id"]
+    assert tool_results[0]["tool_call_id"] == tool_results[1]["tool_call_id"] == "sleep-call"
+    assert model_replies == ["tool", "后台任务已提交", "后台结果已收到"]
+    assert sum(name == "REPLY_END" for name, _ in events) == 1
+    assert calls.mock_calls[-1][0] == "finish"
+    assert calls.finish.await_args.args[-1] is None
+
+
+@pytest.mark.parametrize(
+    ("delivery", "sdk_outcome", "expected"),
+    [
+        ("seen", "completed", "completed"),
+        ("seen", "failed", "failed"),
+        ("seen", "been cancelled", "cancelled"),
+        ("queued", "completed", "completed"),
+        ("queued", "failed", "failed"),
+        ("missing", "completed", "lost"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_resume_settles_background_result_without_task_record(delivery, sdk_outcome, expected):
+    source = json.dumps({"label": "tool_output", "sublabel": "SleepTest · sleep-call"}, ensure_ascii=False)
+    snapshot = AgentState(
+        session_id="session",
+        middle_context={BACKGROUND_PENDING_KEY: {
+            "sleep-call": {
+                "task_id": "missing-task",
+                "reply_id": "reply",
+                "source": source,
+                "seen": False,
+            },
+        }},
+    )
+    snapshot.reply_id = "reply"
+    agent = SimpleNamespace(name="Agent", state=AgentState.model_validate_json(snapshot.model_dump_json()))
+    manager = SimpleNamespace(get_task=AsyncMock(return_value=None))
+    end = ReplyEndEvent(session_id="session", reply_id="reply")
+
+    async def final_reasoning(**_kwargs):
+        yield end
+
+    async with InMemoryMessageBus() as bus:
+        if delivery != "missing":
+            heading = f"<system-notification>Tool 'SleepTest' running in background (id=sleep-call) has {sdk_outcome}"
+            content = (
+                [TextBlock(text=f"{heading}.\n\nResult:\n\n睡眠测试完成。</system-notification>")]
+                if sdk_outcome == "completed"
+                else f"{heading} with no output.</system-notification>"
+            )
+            hint = HintBlock(source=source, hint=content)
+            await bus.queue_push(MessageBusKeys.inbox("session"), hint.model_dump(mode="json"))
+
+        inbox_middleware = InboxMiddleware(message_bus=bus)
+        waiter = WaitForBackgroundToolsMiddleware(BackgroundTools(bus, manager), user_id="project")
+
+        async def resumed_reply(**_kwargs):
+            if delivery != "seen":
+                yield end
+            async for event in inbox_middleware.on_reasoning(agent, {}, final_reasoning):
+                yield event
+
+        async with asyncio.timeout(1):
+            events = [event async for event in waiter.on_reply(agent, {}, resumed_reply)]
+
+    result, = [event for event in events if isinstance(event, ToolResultEndEvent)]
+    assert result.metadata["tool_state"] == expected
+    assert result.state == {"completed": "success", "cancelled": "interrupted"}.get(expected, "error")
+    assert result.reply_id == "reply"
+    assert result.tool_call_id == "sleep-call"
+    assert events.count(end) == 1
+    assert agent.state.middle_context[BACKGROUND_PENDING_KEY] == {}
+    manager.get_task.assert_awaited_once_with("missing-task", user_id="project")
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_archives_abandoned_claim_without_reexecuting(monkeypatch, redis_backend):
+    key = "project", "session"
+    store = session_service.get_session_store()
+    await store.enqueue_message(key, "执行期间进程退出")
+    assert await store.claim(key) is not None
+    run_session = AsyncMock()
+    monkeypatch.setattr(dispatcher, "run_session", run_session)
+    monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
+
+    async with dispatcher.Dispatcher(MessageBus(store)):
+        events = await store.read_events(key, 0, 1000)
+        assert [event.name for event in events] == ["chat_error"]
+        assert "中断" in events[0].data["message"]
+        assert await store.get_run(key) is None
+    run_session.assert_not_called()
 
 
 def test_session_stream_can_subscribe_before_post_and_receive_multiple_turns(chat_client):
@@ -305,7 +643,6 @@ def test_session_stream_can_subscribe_before_post_and_receive_multiple_turns(cha
             assert send_message(client, text).status_code == 202
             assert "event: done" in (line for line in lines)
     assert executed == ["read-log", "read-log"]
-    assert redis.set.await_count == 2
     params = {"project_id": SESSION["project_id"]}
     summaries = client.get("/sessions", params=params).json()
     assert [(row["session_id"], row["title"]) for row in summaries] == [("session", "先检查 search")]
@@ -322,35 +659,31 @@ def test_session_stream_can_subscribe_before_post_and_receive_multiple_turns(cha
 
 def test_session_history_uses_chat_turns_and_scopes_to_project(chat_client):
     client, redis, _ = chat_client
-    redis.records["opsagent:session:project:legacy"] = json.dumps({"context": [
+    redis.set("opsagent:session:project:legacy", json.dumps({"context": [
         {"id": "question", "role": "user", "content": [{"type": "text", "text": "旧会话"}]},
-    ]})
-    redis.records["opsagent:session:project:stored"] = json.dumps({"chat_turns": [{
+    ]}))
+    redis.set("opsagent:session:project:stored", json.dumps({"chat_turns": [{
         "id": "turn", "question": "已保存会话", "created_at": "2026-12-08T01:00:00Z",
         "events": [{"id": "1", "name": "done", "data": {}}],
-    }]})
+    }]}))
     params = {"project_id": "project"}
     assert client.get("/sessions", params=params).json() == []
-    redis.get.assert_not_awaited()
     assert asyncio.run(session_service.backfill_session_summaries()) == 1
-    redis.get.reset_mock()
     assert [item["session_id"] for item in client.get("/sessions", params=params).json()] == ["stored"]
-    redis.get.assert_not_awaited()
     assert client.get("/sessions/legacy", params=params).status_code == 404
     detail = client.get("/sessions/stored", params=params)
     assert detail.status_code == 200
     assert detail.json()["turns"][0]["events"] == [{"id": "1", "name": "done", "data": {}}]
     assert client.get("/sessions", params={"project_id": "other"}).json() == []
     assert client.get("/sessions/stored", params={"project_id": "other"}).status_code == 404
-    redis.records.clear()
+    redis.delete("opsagent:session:project:stored")
     detail = client.get("/sessions/stored", params=params).json()
     assert detail["title"] == "已保存会话"
     assert detail["turns"] == []
 
 
 @pytest.mark.asyncio
-async def test_chat_reserves_session_during_database_write_and_releases_it_on_failure(monkeypatch):
-    monkeypatch.setattr(session_service, "_sessions", {})
+async def test_chat_reserves_session_during_database_write_and_releases_it_on_failure(monkeypatch, redis_backend):
     writing, release = asyncio.Event(), asyncio.Event()
 
     async def failed_upsert(*_args):
@@ -358,26 +691,25 @@ async def test_chat_reserves_session_during_database_write_and_releases_it_on_fa
         await release.wait()
         raise RuntimeError("database unavailable")
 
-    run = AsyncMock()
+    load_agent = AsyncMock()
     monkeypatch.setattr(session_repository, "upsert_session", failed_upsert)
-    monkeypatch.setattr(chat_service, "_run", run)
+    monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
+    monkeypatch.setattr(chat_service, "load_agent", load_agent)
     request = ChatRequest(**SESSION, input={"type": "message", "text": "排查 search 容器"})
-    pending = asyncio.create_task(chat_service.submit_chat(request))
-    await asyncio.wait_for(writing.wait(), timeout=1)
-    try:
+    key = request.project_id, request.session_id
+    store = session_service.get_session_store()
+    bus = MessageBus(store)
+    async with dispatcher.Dispatcher(bus):
+        assert (await bus.submit(request)).after == 0
+        await asyncio.wait_for(writing.wait(), timeout=1)
         with pytest.raises(ChatConflict):
-            await chat_service.submit_chat(request)
-        run.assert_not_called()
-    finally:
+            await bus.submit(request)
         release.set()
-        with pytest.raises(RuntimeError, match="database unavailable"):
-            await pending
-
-    assert session_service.get_live_session(("project", "session")) is None
-    monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
-    assert (await chat_service.submit_chat(request)).after == 0
-    await session_service.get_live_session(("project", "session")).task
-    run.assert_awaited_once()
+        events = await store.read_events(key, 0, 1000)
+        assert [event.name for event in events] == ["chat_error"]
+        assert await store.get_run(key) is None
+    load_agent.assert_not_called()
+    assert (await bus.submit(request)).after == 1
 
 
 def test_ai_approval_continues_without_a_confirmation_request(chat_client):
@@ -390,7 +722,6 @@ def test_ai_approval_continues_without_a_confirmation_request(chat_client):
     assert frames[-1] == ("done", {})
     operation.approval_tool_call.assert_awaited_once()
     assert executed == ["read-log"]
-    redis.set.assert_awaited_once()
 
 
 def test_only_calls_not_approved_by_ai_are_sent_for_human_review(chat_client):
@@ -418,8 +749,8 @@ def test_only_calls_not_approved_by_ai_are_sent_for_human_review(chat_client):
 async def test_approval_agent_awaits_reply_and_requires_an_explicit_allow(monkeypatch):
     monkeypatch.setenv("ZHIPU_API_KEY", "fixture")
     reply = AsyncMock(side_effect=[
-        SimpleNamespace(get_text_content=lambda: " YES "),
-        SimpleNamespace(get_text_content=lambda: "yes, but only under certain conditions"),
+        SimpleNamespace(structured_output={"decision": "allow", "risk": "low", "rule": "fixture", "reason": "read only"}),
+        SimpleNamespace(structured_output={"decision": "ask", "risk": "medium", "rule": "fixture", "reason": "needs approval"}),
     ])
     monkeypatch.setattr(approval_agent, "Agent", lambda **_kwargs: SimpleNamespace(reply=reply))
 

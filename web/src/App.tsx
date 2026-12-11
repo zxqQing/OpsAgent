@@ -1,14 +1,16 @@
-import { Button, Input, Modal } from 'antd';
+import { Button, Dropdown, Input, Modal, type MenuProps } from 'antd';
 import {
-  Activity, ArrowUp, Bell, Check, ChevronDown, ChevronsLeft, ChevronsRight,
-  Circle, FileText, LoaderCircle, Menu, Plus, Settings, ShieldCheck, X,
+  ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CornerDownRight, Ellipsis,
+  FileInput, FileText, Folder, FolderOpen, Layers, LoaderCircle, Menu, Plus, Settings, Shield, TriangleAlert, X,
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import opsAgentAvatar from './assets/opsagent-avatar.png';
+import AskUserPanel from './AskUserPanel';
+import { getProjects, type ProjectSummary } from './projects';
 import {
-  applyEvent, confirmTool, failReply, getSession, getSessionList, restoreReply, streamChat, subscribeChat, waitForApproval,
+  answerAskUser, applyEvent, confirmTool, failReply, getSession, getSessionList, restoreReply, steerChat, streamChat, subscribeChat, waitForApproval,
   type ChatSession, type DataContent, type Reply, type ReplyStream, type SessionSummary, type ToolStep,
 } from './chat';
 
@@ -27,15 +29,14 @@ function readSelection(): { projectId: string; sessionId?: string } {
   }
 }
 
-const navigation = [
-  { title: '项目档案', Icon: FileText },
-  { title: '智能诊断', Icon: Activity, active: true },
-  { title: '修复验证', Icon: ShieldCheck },
-  { title: '监控告警', Icon: Bell },
+const quickDiagnostics = [
+  { title: '排查系统告警', description: '快速定位服务器告警根因', Icon: TriangleAlert, prompt: '请帮我排查系统告警。告警内容、涉及的服务和发生时间：' },
+  { title: '分析运行日志', description: '解析日志，定位异常', Icon: FileText, prompt: '请帮我分析运行日志，定位异常原因。涉及的服务和日志片段：' },
+  { title: '协助部署调试', description: '获取部署与调试步骤', Icon: Layers, prompt: '请帮我梳理部署和调试步骤。应用名称、部署环境和遇到的问题：' },
 ];
 
 const toolStatus: Record<ToolStep['status'], string> = {
-  queued: '等待执行', waiting: '待审核', allowed: '已允许', running: '执行中',
+  queued: '等待执行', waiting: '待审核', awaiting_answer: '等待回答', allowed: '已允许', running: '执行中',
   done: '已完成', denied: '已拒绝', failed: '执行未完成',
 };
 
@@ -91,7 +92,9 @@ function Progress({ tools, live, collapseKey, review }: {
           </span>
           <div className="step-content">
             <span className="tool-name">{tool.name}</span>
-            <span className="step-state">{toolStatus[tool.status]}</span>
+            <span className="step-state">
+              {running && tool.backgroundTaskId ? '后台运行中' : toolStatus[tool.status]}
+            </span>
             {tool.confirmed === true && tool.status !== 'allowed' && <span className="step-state">审核已允许</span>}
             {tool.status === 'waiting' && review && <button type="button" className="text-button" onClick={review}>查看审核</button>}
             {tool.input !== undefined && tool.status !== 'waiting' && <details className="tool-details">
@@ -117,6 +120,7 @@ function ReplyView({ reply, review }: { reply: Reply; review?: () => void }) {
   // 流式回复结束前，前端还无法确认哪一段正文是最终输出。
   const answerStart = done && latestTextIndex > 0 ? latestTextIndex : 0;
   const previous = reply.blocks.slice(0, answerStart);
+  const previousSteps = previous.filter((block) => block.kind !== 'steering');
   const renderBlock = (block: Reply['blocks'][number], index: number) => {
     const detailKey = done ? `done:${block.key}` : block.key;
     switch (block.kind) {
@@ -133,6 +137,11 @@ function ReplyView({ reply, review }: { reply: Reply; review?: () => void }) {
       }
       case 'data':
         return <DataOutput key={detailKey} content={block.content} />;
+      case 'steering':
+        return <div key={block.key} className="steering-message">
+          <span><CornerDownRight size={14} />补充信息</span>
+          <p>{block.text}</p>
+        </div>;
       case 'hint':
         return <details key={detailKey} className="tool-details hint-block">
           <summary>提示{block.source && <span className="detail-type">{block.source}</span>}</summary>
@@ -151,10 +160,11 @@ function ReplyView({ reply, review }: { reply: Reply; review?: () => void }) {
       <img className="assistant-mark" src={opsAgentAvatar} alt="" />
       <div className="reply-body">
         <div className="assistant-name">OpsAgent</div>
-        {previous.some((block) => block.kind !== 'text' || block.text.trim()) && <details className="diagnostic-history">
+        {previousSteps.some((block) => block.kind !== 'text' || block.text.trim()) && <details className="diagnostic-history">
           <summary>排查过程</summary>
-          <div className="diagnostic-history-content">{previous.map(renderBlock)}</div>
+          <div className="diagnostic-history-content">{previousSteps.map(renderBlock)}</div>
         </details>}
+        {previous.filter((block) => block.kind === 'steering').map(renderBlock)}
         {reply.blocks.slice(answerStart).map((block, index) => renderBlock(block, answerStart + index))}
         {reply.status === 'streaming' && <div className="reply-status" role="status"><LoaderCircle size={15} className="spin" />{reply.blocks.length ? '正在诊断' : '正在连接诊断服务'}</div>}
         {reply.status === 'done' && !reply.blocks.some((block) => block.kind !== 'text' || block.text) && <p className="reply-status">本轮诊断已结束。</p>}
@@ -170,6 +180,11 @@ export default function App() {
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
   const [activeId, setActiveId] = useState(initial.sessionId);
   const [projectId, setProjectId] = useState(initial.projectId);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectListState, setProjectListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [projectListRetry, setProjectListRetry] = useState(0);
+  const [projectExpanded, setProjectExpanded] = useState(true);
+  const [composerProjectOpen, setComposerProjectOpen] = useState(false);
   const [listLoading, setListLoading] = useState(Boolean(initial.projectId));
   const [listError, setListError] = useState(false);
   const [listRetry, setListRetry] = useState(0);
@@ -178,13 +193,17 @@ export default function App() {
   const [projectInput, setProjectInput] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draft, setDraft] = useState('');
+  const [steeringError, setSteeringError] = useState<string>();
+  const [sendingSupplement, setSendingSupplement] = useState<string>();
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [dismissedApproval, setDismissedApproval] = useState<string>();
   const [busy, setBusy] = useState(false);
   const running = useRef<AbortController | null>(null);
+  const steeringRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
+  const sessionListRequest = useRef<AbortController | null>(null);
   const confirmingApproval = useRef<string | undefined>(undefined);
+  const approvalHeading = useRef<HTMLHeadingElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const stickToEnd = useRef(true);
@@ -193,7 +212,18 @@ export default function App() {
   const selectedSummary = summaries.find((item) => item.session_id === activeId);
   const latest = session?.replies.at(-1);
   const approval = detailLoading || detailError ? undefined : latest?.approval;
+  const askPrompt = detailLoading || detailError ? undefined : latest?.askPrompt;
   const currentProject = session?.projectId || projectId;
+  const selectedProject = projects.find((project) => project.project_id === currentProject);
+  const projectLabel = selectedProject?.name || currentProject;
+  const projectRows = currentProject && !selectedProject
+    ? [{ project_id: currentProject, name: currentProject }, ...projects]
+    : projects;
+  const steeringReplyId = busy && !latest?.turnEnded ? (approval?.replyId ?? latest?.steeringReplyId) : undefined;
+  const steeringOutbox = latest?.pendingSupplements ?? [];
+  const sendingText = latest?.turnEnded ? undefined : sendingSupplement;
+  const canSubmit = Boolean(!askPrompt && draft.trim() && !sendingSupplement && !detailLoading
+    && !(activeId && (!session || detailError)) && (busy ? steeringReplyId : !approval));
 
   useEffect(() => {
     if (initial.projectId && initial.sessionId) void loadSession(initial.projectId, initial.sessionId);
@@ -201,6 +231,8 @@ export default function App() {
       detailRequest.current?.abort();
       running.current?.abort();
       running.current = null;
+      steeringRequest.current?.abort();
+      steeringRequest.current = null;
     };
   }, [initial]);
 
@@ -213,8 +245,22 @@ export default function App() {
   }, [projectId, activeId]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    setProjectListState('loading');
+    void getProjects(controller.signal).then((items) => {
+      if (controller.signal.aborted) return;
+      setProjects(items);
+      setProjectListState('ready');
+    }).catch(() => {
+      if (!controller.signal.aborted) setProjectListState('error');
+    });
+    return () => controller.abort();
+  }, [projectListRetry]);
+
+  useEffect(() => {
     if (!projectId) return;
     const controller = new AbortController();
+    sessionListRequest.current = controller;
     setListLoading(true);
     setListError(false);
     void getSessionList(projectId, controller.signal).then((items) => {
@@ -229,11 +275,16 @@ export default function App() {
     }).finally(() => {
       if (!controller.signal.aborted) setListLoading(false);
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (sessionListRequest.current === controller) sessionListRequest.current = null;
+    };
   }, [projectId, listRetry]);
   useLayoutEffect(() => {
-    if (stickToEnd.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-  }, [session]);
+    if (stickToEnd.current && viewport.current) {
+      viewport.current.scrollTop = activeId ? viewport.current.scrollHeight : 0;
+    }
+  }, [activeId, session, sendingSupplement, steeringOutbox.length]);
 
   function updateReply(session: ChatSession, replyId: string, update: (reply: Reply) => Reply) {
     setSessions((items) => items.map((item) => item.id === session.session_id && item.projectId === session.project_id
@@ -283,11 +334,14 @@ export default function App() {
     try {
       const detail = await getSession(target, controller.signal);
       if (controller.signal.aborted) return;
-      const loaded = {
-        id, projectId: project, title: detail.title,
-        replies: detail.turns.map((turn) => restoreReply(turn, turn.id === detail.active_turn_id)),
-      };
-      setSessions((items) => [...items.filter((item) => item.id !== id || item.projectId !== project), loaded]);
+      setSessions((items) => {
+        const cached = items.find((item) => item.id === id && item.projectId === project);
+        const loaded = {
+          id, projectId: project, title: detail.title,
+          replies: detail.turns.map((turn) => restoreReply(turn, turn.id === detail.active_turn_id, cached?.replies.at(-1))),
+        };
+        return [...items.filter((item) => item !== cached), loaded];
+      });
       if (detail.active_turn_id) {
         void observe(target, detail.active_turn_id, (onEvent, onApproval, signal) =>
           subscribeChat(target, detail.after, onEvent, onApproval, signal));
@@ -307,6 +361,7 @@ export default function App() {
   function openSettings() {
     setProjectInput(currentProject);
     setDrawerOpen(false);
+    setComposerProjectOpen(false);
     setSettingsOpen(true);
   }
 
@@ -317,6 +372,8 @@ export default function App() {
     detailRequest.current = null;
     running.current?.abort();
     running.current = null;
+    steeringRequest.current?.abort();
+    steeringRequest.current = null;
     confirmingApproval.current = undefined;
     setBusy(false);
     setDetailLoading(false);
@@ -324,28 +381,72 @@ export default function App() {
     stickToEnd.current = true;
     setActiveId(id);
     setDraft('');
-    setDismissedApproval(undefined);
+    setSteeringError(undefined);
+    setSendingSupplement(undefined);
     if (id) void loadSession(projectId, id);
+  }
+
+  function selectProject(id: string) {
+    setProjectExpanded(true);
+    setComposerProjectOpen(false);
+    if (projectId === id) {
+      setDrawerOpen(false);
+      return;
+    }
+    sessionListRequest.current?.abort();
+    selectSession();
+    if (!projectId) setDraft(draft);
+    setSessions([]);
+    setSummaries([]);
+    setListError(false);
+    setListLoading(true);
+    setProjectId(id);
   }
 
   function saveProject(event: FormEvent) {
     event.preventDefault();
     const value = projectInput.trim();
     if (!value) return;
-    if (projectId !== value) {
-      selectSession();
-      setSessions([]);
-      setSummaries([]);
-      setProjectId(value);
-    }
+    selectProject(value);
     setSettingsOpen(false);
   }
 
+  async function submitSteering() {
+    if (!session || !steeringReplyId || !latest) return;
+    const controller = new AbortController();
+    steeringRequest.current = controller;
+    const target = { project_id: session.projectId, session_id: session.id };
+    const text = draft.trim();
+    setSendingSupplement(text);
+    setSteeringError(undefined);
+    try {
+      const id = await steerChat(target, steeringReplyId, text, controller.signal);
+      if (controller.signal.aborted) return;
+      updateReply(target, latest.id, (reply) => {
+        // Injection or the terminal event may arrive before the HTTP response.
+        if (reply.turnEnded || reply.blocks.some((block) => block.kind === 'steering' && block.id === id)) return reply;
+        return { ...reply, pendingSupplements: [...(reply.pendingSupplements ?? []), { id, text }] };
+      });
+      setDraft((current) => current === draft ? '' : current);
+    } catch (error) {
+      if (!controller.signal.aborted) setSteeringError(error instanceof Error ? error.message : '提交补充信息失败。');
+    } finally {
+      if (steeringRequest.current === controller) {
+        steeringRequest.current = null;
+        setSendingSupplement(undefined);
+      }
+    }
+  }
+
   function submit() {
+    if (!canSubmit || steeringRequest.current) return;
+    if (running.current || busy) {
+      void submitSteering();
+      return;
+    }
     const question = draft.trim();
-    if (!question || running.current || approval || detailLoading || (activeId && (!session || detailError))) return;
     if (!currentProject) {
-      openSettings();
+      setComposerProjectOpen(true);
       return;
     }
     const id = session?.id ?? crypto.randomUUID();
@@ -362,6 +463,7 @@ export default function App() {
     stickToEnd.current = true;
     setActiveId(id);
     setDraft('');
+    setSteeringError(undefined);
     const target = { project_id: currentProject, session_id: id };
     void observe(target, reply.id, (onEvent, onApproval, signal) =>
       streamChat(target, question, onEvent, onApproval, signal));
@@ -375,7 +477,7 @@ export default function App() {
 
     const updateApproval = (submitting: boolean, error?: string) => {
       updateReply(target, latest.id, (reply) => reply.approval?.id === approval.id
-        ? { ...reply, approval: { ...reply.approval, submitting }, error }
+        ? { ...reply, approval: { ...reply.approval, submitting, error } }
         : reply);
     };
 
@@ -390,30 +492,88 @@ export default function App() {
     }
   }
 
+  const projectMenu: MenuProps = {
+    items: [
+      ...projectRows.map((project) => ({
+        key: `project:${project.project_id}`,
+        label: <span className="project-menu-name" title={project.name}>{project.name}</span>,
+        icon: <Folder size={16} />,
+        onClick: () => selectProject(project.project_id),
+      })),
+      ...(projectListState === 'error' ? [{
+        key: 'retry', label: '重试加载项目', onClick: () => setProjectListRetry((attempt) => attempt + 1),
+      }] : []),
+      ...(projectListState === 'loading' ? [{ key: 'loading', label: '正在加载项目…', disabled: true }] : []),
+      { key: 'manual', label: '输入已有项目 ID', onClick: openSettings },
+    ],
+    selectedKeys: currentProject ? [`project:${currentProject}`] : [],
+    style: { maxHeight: 'min(360px, 55dvh)', maxWidth: 'min(360px, 90vw)', overflow: 'auto' },
+  };
+
+  function renderSession(item: SessionSummary) {
+    const active = item.session_id === activeId;
+    return <button key={item.session_id} type="button" className={`session${active ? ' active' : ''}`}
+      aria-current={active ? 'true' : undefined} onClick={() => selectSession(item.session_id)} title={item.title}>
+      {item.title}
+    </button>;
+  }
+
   return <div className={`workspace${collapsed ? ' rail-collapsed' : ''}`}>
     {drawerOpen && <button className="drawer-backdrop" type="button" aria-label="关闭侧栏" onClick={() => setDrawerOpen(false)} />}
     <aside className={`sidebar${drawerOpen ? ' is-open' : ''}`}>
       <div className="brand-row">
         <div className="brand"><img className="brand-mark" src={opsAgentAvatar} alt="" /><span className="rail-label">OpsAgent</span></div>
-        <button type="button" className="icon-button rail-toggle" aria-label={collapsed ? '展开侧栏' : '收起侧栏'} onClick={() => setCollapsed(!collapsed)}>
-          {collapsed ? <ChevronsRight size={19} /> : <ChevronsLeft size={19} />}
+        <button type="button" className="icon-button rail-toggle" aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
+          aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}>
+          {collapsed ? <img className="brand-mark" src={opsAgentAvatar} alt="" /> : <ChevronLeft size={19} aria-hidden="true" />}
         </button>
         <button type="button" className="icon-button mobile-close" aria-label="关闭侧栏" onClick={() => setDrawerOpen(false)}><X size={20} /></button>
       </div>
-      <button type="button" className="new-chat" onClick={() => { selectSession(); composer.current?.focus(); }} title="新建诊断"><Plus size={20} /><span className="rail-label">新建诊断</span></button>
-      <nav className="navigation" aria-label="工作台导航">
-        {navigation.map(({ title, Icon, active }) => <button key={title} type="button" className={`nav-item${active ? ' selected' : ''}`}
-          disabled={!active} aria-current={active ? 'page' : undefined} aria-label={title} title={active ? title : `${title}暂未接入`} onClick={() => setDrawerOpen(false)}>
-          <Icon size={22} /><span className="rail-label">{title}</span>
-        </button>)}
-      </nav>
-      <div className="recent rail-label">
-        <h2>最近会话</h2>
-        {summaries.map((item) => <button key={item.session_id} type="button" className={`session${item.session_id === activeId ? ' active' : ''}`}
-          aria-current={item.session_id === activeId ? 'true' : undefined} onClick={() => selectSession(item.session_id)} title={item.title}>{item.title}</button>)}
-        {listLoading && <p role="status">正在加载会话…</p>}
-        {listError && <p role="alert">会话加载失败。<button className="text-button" onClick={() => setListRetry((attempt) => attempt + 1)}>重试</button></p>}
-        {!summaries.length && !listLoading && !listError && <p>暂无会话</p>}
+      <button type="button" className="new-chat" onClick={() => { selectSession(); composer.current?.focus(); }} aria-label="新聊天" title="新聊天">
+        <Plus size={20} /><span className="rail-label">新聊天</span>
+      </button>
+      <Dropdown menu={projectMenu} trigger={['click']} placement="bottomLeft">
+        <button className="nav-item project-archive" type="button" aria-label="项目档案" aria-haspopup="menu" title="项目档案">
+          <FileText size={19} /><span className="rail-label">项目档案</span>
+        </button>
+      </Dropdown>
+      <div className="sidebar-scroll rail-label">
+        <section className="project-section" aria-labelledby="project-heading">
+          <div className="sidebar-section-heading">
+            <h2 id="project-heading">项目</h2>
+            <button type="button" className="icon-button project-add" onClick={openSettings} title="输入项目 ID" aria-label="输入项目 ID"><Plus size={17} /></button>
+          </div>
+          {projectRows.map(({ project_id, name }) => {
+            const selected = project_id === currentProject;
+            return <div key={project_id}>
+              <div className={`project-row${selected ? ' is-current' : ''}`}>
+                <button className="project-row-name" type="button" aria-current={selected ? 'true' : undefined}
+                  title={name} onClick={() => selectProject(project_id)}>
+                  {selected && projectExpanded ? <FolderOpen size={18} /> : <Folder size={18} />}
+                  <span>{name}</span>
+                </button>
+                {selected && <button className="project-disclosure" type="button"
+                  aria-label={projectExpanded ? '收起项目会话' : '展开项目会话'} aria-expanded={projectExpanded}
+                  onClick={() => setProjectExpanded((expanded) => !expanded)}>
+                  {projectExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                </button>}
+              </div>
+              {selected && projectExpanded && summaries.map(renderSession)}
+            </div>;
+          })}
+          {projectListState === 'loading' && <p role="status">正在加载项目…</p>}
+          {projectListState === 'error' && <p role="alert">项目加载失败。<button className="text-button" type="button"
+            onClick={() => setProjectListRetry((attempt) => attempt + 1)}>重试</button></p>}
+          {projectListState === 'ready' && !projectRows.length && <p>暂无项目</p>}
+        </section>
+        <section className="recent" aria-labelledby="recent-heading">
+          <div className="sidebar-section-heading"><h2 id="recent-heading">最近聊天</h2></div>
+          {summaries.slice(0, 5).map(renderSession)}
+          {listLoading && <p role="status">正在加载会话…</p>}
+          {listError && <p role="alert">会话加载失败。<button className="text-button" type="button"
+            onClick={() => setListRetry((attempt) => attempt + 1)}>重试</button></p>}
+          {!summaries.length && !listLoading && !listError && <p>{currentProject ? '暂无会话' : '选择项目后查看会话。'}</p>}
+        </section>
       </div>
       <div className="sidebar-foot"><button type="button" className="nav-item" title="设置" aria-label="设置" onClick={openSettings}><Settings size={22} /><span className="rail-label">设置</span></button></div>
     </aside>
@@ -421,38 +581,122 @@ export default function App() {
     <main className={`main${activeId ? '' : ' is-empty'}`}>
       <header className="topbar">
         <button type="button" className="icon-button mobile-menu" aria-label="打开侧栏" onClick={() => setDrawerOpen(true)}><Menu size={22} /></button>
-        <span className="topbar-title">智能诊断</span>
-        <button type="button" className={`project-button${currentProject ? '' : ' needs-project'}`} onClick={openSettings} title={currentProject || '填写已有项目 ID'}>
-          {currentProject ? <><FileText size={15} /><span>{currentProject}</span></> : '设置项目 ID'}
-          <ChevronDown size={15} />
-        </button>
+        <Dropdown menu={projectMenu} trigger={['click']} placement="bottomLeft">
+          <button type="button" className="project-button topbar-project" aria-haspopup="menu" aria-label={projectLabel ? `切换项目，当前项目 ${projectLabel}` : '选择项目'}
+            title={projectLabel || '选择项目'}>
+            <Folder size={22} /><span>{projectLabel || '选择项目'}</span><ChevronDown size={16} />
+          </button>
+        </Dropdown>
+        <button type="button" className="icon-button topbar-settings" aria-label="项目设置" title="项目设置" onClick={openSettings}><Ellipsis size={23} /></button>
       </header>
       <div className="messages" ref={viewport} onScroll={(event) => {
         const element = event.currentTarget;
         stickToEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < 90;
       }}>
-        <div className="conversation">
-          <h1>{session?.title ?? selectedSummary?.title ?? (activeId ? '诊断会话' : '新建诊断')}</h1>
+        {activeId ? <div className="conversation">
+          <h1>{session?.title ?? selectedSummary?.title ?? '诊断会话'}</h1>
           {detailLoading ? <p className="reply-status" role="status"><LoaderCircle size={15} className="spin" />正在读取会话…</p>
             : detailError && activeId ? <p className="reply-error" role="alert">{detailError} <button className="text-button" onClick={() => void loadSession(projectId, activeId)}>重试</button></p>
-            : session ? session.replies.map((reply) => <ReplyView key={reply.id} reply={reply} review={reply.approval ? () => setDismissedApproval(undefined) : undefined} />)
-            : <div className="empty-state"><img className="assistant-mark" src={opsAgentAvatar} alt="" /><div>
-              <div className="assistant-name">OpsAgent</div>
-              <p>{currentProject ? '描述故障现象、涉及的服务和出现时间，开始排查。' : '填写已有项目 ID，然后描述你要排查的故障。'}</p>
-            </div></div>}
-        </div>
+            : session?.replies.map((reply) => <ReplyView key={reply.id} reply={reply}
+              review={approval && reply.approval?.id === approval.id ? () => approvalHeading.current?.focus() : undefined} />)}
+        </div> : <div className="welcome">
+          <div className="welcome-intro">
+            <img className="assistant-mark welcome-avatar" src={opsAgentAvatar} alt="" />
+            <h1>你好，我是 OpsAgent</h1>
+            <p>描述故障现象，我会自动排查并给出处理建议。</p>
+          </div>
+          <div className="quick-diagnostics" aria-label="快捷诊断">
+            {quickDiagnostics.map(({ title, description, Icon, prompt }) => <button key={title} className="quick-diagnostic"
+              type="button" onClick={() => {
+                setDraft(prompt);
+                setSteeringError(undefined);
+                composer.current?.focus();
+              }}>
+              <Icon aria-hidden="true" />
+              <span><span className="quick-title">{title}</span><span className="quick-description">{description}</span></span>
+            </button>)}
+          </div>
+        </div>}
       </div>
       <div className="composer-area">
-        <form className="composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
-          <textarea ref={composer} rows={2} value={draft} aria-label="故障描述" placeholder={approval ? '完成工具审核后继续诊断…' : session ? '继续描述故障，或提出新的问题…' : '描述你遇到的故障…'}
-            onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-                event.preventDefault();
-                submit();
-              }
-            }} />
-          <button className="send" type="submit" aria-label="发送诊断消息" disabled={!draft.trim() || busy || Boolean(approval) || detailLoading || Boolean(activeId && (!session || detailError))}><ArrowUp size={23} /></button>
+        <div className="composer-dock">
+          {(steeringOutbox.length > 0 || sendingText) && <ul className="steering-outbox" aria-label="待读取的补充信息">
+            {steeringOutbox.map((item) => <li className="steering-item" key={item.id}>
+                <CornerDownRight size={16} aria-hidden="true" />
+                <div className="steering-item-content" role="status">
+                  <p>{item.text}</p>
+                  <span>{askPrompt ? '等待答复后读取' : approval ? '等待审核后读取' : busy ? '等待 Agent 读取' : '连接中断，等待确认'}</span>
+                </div>
+                <div className="steering-item-actions">
+                  <button className="steering-action" type="button" title="复制到输入框" aria-label="复制补充信息到输入框"
+                    disabled={Boolean(draft) || Boolean(sendingSupplement)} onClick={() => {
+                    setDraft(item.text);
+                    setSteeringError(undefined);
+                    composer.current?.focus();
+                  }}><FileInput size={15} /></button>
+                  <button className="steering-action" type="button" title="隐藏提示" aria-label="隐藏这条补充信息的等待提示"
+                    onClick={() => {
+                      if (session && latest) updateReply({ project_id: session.projectId, session_id: session.id }, latest.id,
+                        (reply) => ({ ...reply, pendingSupplements: reply.pendingSupplements?.filter(({ id }) => id !== item.id) }));
+                    }}><X size={15} /></button>
+                </div>
+              </li>)}
+            {sendingText && <li className="steering-item">
+              <LoaderCircle size={16} className="spin" aria-hidden="true" />
+              <div className="steering-item-content" role="status">
+                <p>{sendingText}</p>
+                <span>发送中</span>
+              </div>
+            </li>}
+          </ul>}
+        {approval && <section className="composer-panel approval-panel" aria-labelledby="approval-title">
+          <header className="composer-panel-header">
+            <h2 id="approval-title" ref={approvalHeading} tabIndex={-1}><Shield size={17} aria-hidden="true" />工具执行审核</h2>
+          </header>
+          <div className="composer-panel-body">
+            <ul className="approval-list">{approval.calls.map((call) => <li key={call.id}>
+              <h3>{call.name}</h3><pre>{formatInput(call.input) ?? '无参数'}</pre>
+            </li>)}</ul>
+          </div>
+          <footer className="composer-panel-footer">
+            {approval.error && <p className="composer-panel-error" role="alert">{approval.error}</p>}
+            {approval.submitting && <p className="approval-status" role="status">正在提交审核决定…</p>}
+            <Button autoInsertSpace={false} disabled={approval.submitting || !busy} onClick={() => void confirm(false)}>拒绝</Button>
+            <Button type="primary" disabled={approval.submitting || !busy}
+              onClick={() => void confirm(true)}>允许执行</Button>
+          </footer>
+        </section>}
+        {askPrompt && session && <AskUserPanel key={askPrompt.id} prompt={askPrompt} onAnswer={(answers) => {
+          const controller = running.current;
+          if (!controller) return Promise.reject(new Error('诊断连接已断开，请重新打开当前会话后提交。'));
+          return answerAskUser({ project_id: session.projectId, session_id: session.id }, askPrompt.id, answers, controller.signal);
+        }} />}
+        <form onSubmit={(event) => { event.preventDefault(); submit(); }}>
+          <div className="composer">
+            <textarea ref={composer} rows={2} value={draft} aria-label={busy ? '补充信息' : '故障描述'} disabled={Boolean(askPrompt)}
+              placeholder={askPrompt ? '请先回答上方的问题…' : approval ? '补充线索，审核后 Agent 会继续读取…' : busy ? '补充线索，或指定优先排查项…' : session ? '继续描述故障，或提出新的问题…' : '描述你遇到的故障…'}
+              onChange={(event) => { setDraft(event.target.value); setSteeringError(undefined); }} onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                  event.preventDefault();
+                  submit();
+                }
+              }} />
+            <div className="composer-actions">
+              <Dropdown menu={projectMenu} trigger={['click']} placement="topLeft" open={composerProjectOpen}
+                onOpenChange={setComposerProjectOpen}>
+                <button className="project-button composer-project" type="button" aria-haspopup="menu" aria-expanded={composerProjectOpen}
+                  aria-label={projectLabel ? `切换项目，当前项目 ${projectLabel}` : '选择项目'} title={projectLabel || '选择项目'}>
+                  <Folder size={16} /><span>{projectLabel || '选择项目'}</span><ChevronDown size={14} />
+                </button>
+              </Dropdown>
+              <button className="send" type="submit" aria-label={busy ? '发送补充信息' : '发送诊断消息'} disabled={!canSubmit}>
+                <ArrowUp size={23} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          {steeringError && <p className="steering-error" role="alert">{steeringError}</p>}
         </form>
+        </div>
       </div>
     </main>
 
@@ -465,15 +709,5 @@ export default function App() {
       </form>
     </Modal>
 
-    <Modal title="工具执行审核" open={Boolean(approval && approval.id !== dismissedApproval && !settingsOpen)} width={560}
-      closable={!approval?.submitting} keyboard={!approval?.submitting} maskClosable={false} onCancel={() => setDismissedApproval(approval?.id)} footer={null}>
-      <p className="dialog-note">OpsAgent 请求执行以下工具。请检查参数后决定是否允许。</p>
-      <ul className="approval-list">{approval?.calls.map((call) => <li key={call.id}>
-        <h3>{call.name}</h3><pre>{formatInput(call.input)}</pre>
-      </li>)}</ul>
-      {latest?.error && <p className="reply-error" role="alert">{latest.error}</p>}
-      <div className="modal-actions"><Button disabled={approval?.submitting} onClick={() => void confirm(false)}>拒绝</Button><Button type="primary" disabled={approval?.submitting} onClick={() => void confirm(true)}>允许执行</Button></div>
-      {approval?.submitting && <p className="reply-status" role="status">正在提交审核决定…</p>}
-    </Modal>
   </div>;
 }

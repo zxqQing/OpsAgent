@@ -7,7 +7,18 @@ from sqlalchemy.orm import Session
 
 from src.opsagent.database.database import get_engine
 from src.opsagent.schemas.profile import ProjectProfile
-from src.opsagent.schemas.project import CreateProjectRequest, Project
+from src.opsagent.schemas.project import CreateProjectRequest, Project, ProjectSummary
+
+
+async def list_projects() -> list[ProjectSummary]:
+    def load_projects() -> list[ProjectSummary]:
+        with Session(get_engine()) as session:
+            rows = session.execute(
+                select(Project.id, Project.name).order_by(Project.created_at.desc(), Project.id)
+            )
+            return [ProjectSummary(project_id=project_id, name=name) for project_id, name in rows]
+
+    return await asyncio.to_thread(load_projects)
 
 
 async def create(request: CreateProjectRequest) -> Project:

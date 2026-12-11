@@ -7,26 +7,33 @@ from contextlib import aclosing
 from dataclasses import dataclass
 
 from agentscope.agent import Agent, ContextConfig
-from agentscope.app.middleware import ToolOffloadMiddleware
+from agentscope.app.middleware import InboxMiddleware
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
-    AgentEvent, ConfirmResult, RequireUserConfirmEvent, UserConfirmResultEvent,
+    AgentEvent, ConfirmResult, CustomEvent, RequireUserConfirmEvent, UserConfirmResultEvent,
+    RequireExternalExecutionEvent, ExternalExecutionResultEvent,
 )
-from agentscope.message import Msg, ToolCallBlock
-from agentscope.middleware import SteeringQueue, SteeringMiddleware
+from agentscope.message import Msg, ToolCallBlock, ToolCallState
+from agentscope.middleware import MiddlewareBase, SteeringMiddleware, SteeringSource
 from agentscope.model import OpenAIChatModel
 from agentscope.permission import PermissionContext, PermissionMode
 from agentscope.state import AgentState
-from agentscope.tool import Bash, Edit, Read, Toolkit, Write
+from agentscope.tool import Bash, Edit, Read, Toolkit, Write, ToolBase, AskUser, PowerShell, Glob, Grep
 
 from src.opsagent.agent.operation.approval_agent import approval_tool_call
 from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt
 from src.opsagent.repositories import project_repository
+from src.opsagent.runtime.steering import agent_session_id
 from src.opsagent.schemas.project import Project
+from src.opsagent.tools.background_tools import (
+    BackgroundTools,
+    SleepTestOffloadMiddleware,
+    WaitForBackgroundToolsMiddleware,
+    build_sleep_test_tool,
+)
 
 # 单个工具调用的 AI 初审超时时间，超时视为未通过并转人工。
 AI_APPROVAL_TIMEOUT_SECONDS = 15
-
 
 @dataclass
 class ApprovalRequest:
@@ -49,8 +56,20 @@ class ApprovalRequest:
             ],
         )
 
+@dataclass
+class ExternalRequest:
+    reply_id: str
+    calls: list[ToolCallBlock]
 
-async def load_agent(project_id: str, session_id: str, saved_state: dict | None) -> Agent:
+async def load_agent(
+    project_id: str,
+    session_id: str,
+    saved_state: dict | None,
+    *,
+    steering: SteeringSource,
+    resume: bool = False,
+    background_tools: BackgroundTools | None = None,
+) -> Agent:
     """从上一轮诊断的状态构建 Agent。"""
     project = await project_repository.get_by_id(project_id)
     if project is None:
@@ -61,13 +80,38 @@ async def load_agent(project_id: str, session_id: str, saved_state: dict | None)
         else AgentState(session_id=session_id)
     )
 
-    # 新一轮重置权限上下文，审批恢复复用该轮的 Agent。
-    state.permission_context = PermissionContext(mode=PermissionMode.DEFAULT)
-    return _build_agent(state, project)
+    if not resume:
+        state.permission_context = PermissionContext(mode=PermissionMode.DEFAULT)
+    key = project_id, session_id
+    state.session_id = agent_session_id(key)
+    return _build_agent(state, project, steering=steering,background_tools=background_tools)
 
 
-def _build_agent(state: AgentState, project: Project | None) -> Agent:
-    """根据会话状态和项目档案构建本轮诊断 Agent。"""
+def _build_agent(
+    state: AgentState,
+    project: Project | None,
+    *,
+    steering: SteeringSource,
+    background_tools: BackgroundTools | None = None,
+) -> Agent:
+    tools: list[ToolBase] = [Bash(),PowerShell(), Read(), Write(), Edit(),Glob(),Grep(),AskUser()]
+    middlewares: list[MiddlewareBase] = [SteeringMiddleware(steering)]
+
+    if background_tools is not None:
+        middlewares.append(InboxMiddleware(message_bus=background_tools.bus))
+
+        if project is not None:
+            tools.append(build_sleep_test_tool())
+            middlewares.append(WaitForBackgroundToolsMiddleware(background_tools, user_id=project.id))
+            middlewares.append(
+                SleepTestOffloadMiddleware(
+                    bg_manager=background_tools.manager,
+                    message_bus=background_tools.bus,
+                    user_id=project.id,
+                    agent_id="opsagent-diagnosis",
+                    timeout_secs=2.0,
+                ),
+            )
     # 返回新的 Agent 实例，状态从 Redis 恢复。
     return Agent(
         # Agent 名称，仅用于标识。
@@ -89,7 +133,7 @@ def _build_agent(state: AgentState, project: Project | None) -> Agent:
         # 恢复出来的会话状态。
         state=state,
         # 可用工具集合：命令执行和文件读写。
-        toolkit=Toolkit(tools=[Bash(), Read(), Write(), Edit()]),
+        toolkit=Toolkit(tools=tools),
         # 上下文压缩配置，避免长会话撑爆模型窗口。
         context_config=ContextConfig(
             # 使用 70% 上下文时触发压缩。
@@ -102,7 +146,7 @@ def _build_agent(state: AgentState, project: Project | None) -> Agent:
             max_image_num=5,
         ),
         # 启用 Steering，允许在运行中注入用户引导消息。
-        middlewares=[SteeringMiddleware(SteeringQueue()),ToolOffloadMiddleware],
+        middlewares=middlewares,
     )
 
 
@@ -115,8 +159,6 @@ async def _ai_approves(call: ToolCallBlock) -> bool:
             "tool": call.name,
             # 工具参数从 JSON 字符串解析成对象。
             "arguments": json.loads(call.input),
-            # 当前工作目录，帮助审批 Agent 判断命令影响范围。
-            "working_directory": os.getcwd(),
         }, ensure_ascii=False)
         # 给 AI 审批设置超时，避免阻塞整轮诊断。
         async with asyncio.timeout(AI_APPROVAL_TIMEOUT_SECONDS):
@@ -130,38 +172,35 @@ async def _ai_approves(call: ToolCallBlock) -> bool:
 
 
 async def agent_loop(
-    agent: Agent, next_input: Msg | UserConfirmResultEvent,
-) -> AsyncGenerator[AgentEvent | ApprovalRequest, None]:
-    """消费 Agent 事件流，直到本轮结束或需要人工审批。
-    每次循环做四件事：
-    1. 转发 Agent 产出的事件，跳过消息对象和待确认事件；
-    2. 收集本轮所有 RequireUserConfirmEvent；
-    3. 流结束后对所有待审工具调用并发做 AI 初审；
-    4. 全部通过则把确认结果喂回 Agent 继续循环；
-       否则产出一个 ApprovalRequest 并结束生成器，等人工决定后
-       用新的 UserConfirmResultEvent 重新调用本函数恢复执行。
-    """
+    agent: Agent, next_input: Msg | UserConfirmResultEvent | ExternalExecutionResultEvent,
+) -> AsyncGenerator[AgentEvent | ApprovalRequest | ExternalRequest, None]:
+    """推进 Agent，直到完成、需要人工审批或需要用户回答。"""
     while True:
-        # 收集本轮出现的所有待确认调用，可能不止一个。
-        pending: list[RequireUserConfirmEvent] = []
+        resumed_reply_id = next_input.reply_id if isinstance(next_input, (UserConfirmResultEvent, ExternalExecutionResultEvent)) else None
         # 消费一段 Agent 事件流；提前结束时由 aclosing 负责关闭底层流。
         async with aclosing(agent.reply_stream(next_input)) as events:
             async for event in events:
-                if isinstance(event, RequireUserConfirmEvent):
-                    # 待确认事件不直接下发，先攒起来统一处理。
-                    pending.append(event)
-                elif not isinstance(event, Msg):
-                    # 消息对象只用于内部上下文，不作为前端事件转发。
+                # SDK 在恢复流产出首个事件前已经重开追问窗口。
+                if resumed_reply_id is not None:
+                    yield CustomEvent(name="steering_open", value={"reply_id": resumed_reply_id})
+                    resumed_reply_id = None
+                if not isinstance(event, (Msg, RequireUserConfirmEvent, RequireExternalExecutionEvent)):
                     yield event
-        # 没有任何待确认调用，说明本轮已经自然结束。
-        if not pending:
+        # 同批审批可能在 AskUser 恢复前已发出，SDK 恢复流不会重发旧事件。
+        awaiting = agent.state.get_awaiting_tool_calls(agent.name)
+        if not awaiting:
             return
-        # 把多个待确认事件里的工具调用合平成一份清单。
-        calls = [call for event in pending for call in event.tool_calls]
+        reply_id = agent.state.reply_id
+        yield CustomEvent(name="steering_closed", value={"reply_id": reply_id})
+        external_calls = [call for call in awaiting if call.state == ToolCallState.SUBMITTED]
+        if external_calls:
+            yield ExternalRequest(reply_id, external_calls)
+            return
+        calls = [call for call in awaiting if call.state == ToolCallState.ASKING]
         # 并发做 AI 初审，单个失败会由 _ai_approves 转成 False。
         ai_decisions = await asyncio.gather(*(_ai_approves(call) for call in calls))
         # 记录本批调用的归属回复和初审结论，供人工审批与恢复使用。
-        approval = ApprovalRequest(pending[0].reply_id, calls, ai_decisions)
+        approval = ApprovalRequest(reply_id, calls, ai_decisions)
         if not all(ai_decisions):
             # 只要有一个未通过初审，就把整批交给人工，生成器到此结束。
             yield approval

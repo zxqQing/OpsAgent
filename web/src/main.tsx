@@ -8,7 +8,7 @@ import './styles.css';
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ConfigProvider locale={zhCN} theme={{
-      token: { colorPrimary: '#2c5d34', colorText: '#181c18', borderRadius: 8, fontFamily: 'inherit' },
+      token: { colorPrimary: '#72608f', colorText: '#211e27', borderRadius: 8, fontFamily: 'inherit' },
     }}>
       <App />
     </ConfigProvider>

@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => {
     changeOrigin: true,
     rewrite: (path: string) => path.replace(/^\/api/, ''),
   };
-  const proxy = { '/api/chat': apiProxy, '/api/sessions': apiProxy };
+  const proxy = { '/api/chat': apiProxy, '/api/sessions': apiProxy, '/api/projects': apiProxy };
   return {
     plugins: [react()],
     server: { proxy },

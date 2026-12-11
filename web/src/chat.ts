@@ -1,27 +1,37 @@
 export type ChatSession = { project_id: string; session_id: string };
 type ChatInput =
   | { type: 'message'; text: string }
-  | { type: 'approval'; approval_id: string; confirmed: boolean };
+  | { type: 'approval'; approval_id: string; confirmed: boolean }
+  | { type: 'external'; external_id: string; answers: ExternalAnswerGroup[] };
+
+export type ExternalAnswer = { question: string; selected: string[]; other: string | null };
+export type ExternalAnswerGroup = { call_id: string; answers: ExternalAnswer[] };
+type AskOption = { label: string; description: string; preview: string };
+export type AskQuestion = { callId: string; question: string; context: string; multiSelect: boolean; options: AskOption[] };
+export type AskPrompt = { id: string; questions: AskQuestion[] };
 
 export type ToolCall = { id: string; name: string; input: unknown };
-export type Approval = { id: string; replyId: string; calls: ToolCall[]; submitting?: boolean };
-export type ToolStatus = 'queued' | 'waiting' | 'allowed' | 'running' | 'done' | 'denied' | 'failed';
+export type Approval = { id: string; replyId: string; calls: ToolCall[]; submitting?: boolean; error?: string };
+export type ToolStatus = 'queued' | 'waiting' | 'awaiting_answer' | 'allowed' | 'running' | 'done' | 'denied' | 'failed';
 
 type TextBlock = { kind: 'text' | 'thinking'; key: string; text: string; complete: boolean };
 export type DataContent = { key: string; mediaType: string; name: string; base64: string; url: string };
 type DataBlock = { kind: 'data'; key: string; content: DataContent };
 type HintBlock = { kind: 'hint'; key: string; source: string; content: unknown };
+type SteeringBlock = { kind: 'steering'; key: string; id: string; text: string };
+type PendingSupplement = { id: string; text: string };
 export type ToolStep = {
   key: string;
   name: string;
   status: ToolStatus;
+  backgroundTaskId?: string;
   input?: unknown;
   confirmed?: boolean;
   output?: string;
   dataOutputs?: DataContent[];
 };
 type ProgressBlock = { kind: 'progress'; key: string; tools: ToolStep[] };
-type ReplyBlock = TextBlock | ProgressBlock | DataBlock | HintBlock;
+type ReplyBlock = TextBlock | ProgressBlock | DataBlock | HintBlock | SteeringBlock;
 type StreamEvent = { id: string; name: string; data: Record<string, unknown> };
 export type SessionSummary = { session_id: string; title: string; updated_at: string };
 type SavedTurn = { id: string; question: string; events: StreamEvent[] };
@@ -41,8 +51,12 @@ export type Reply = {
   blocks: ReplyBlock[];
   status: 'streaming' | 'waiting' | 'done' | 'error';
   approval?: Approval;
+  askPrompt?: AskPrompt;
   error?: string;
   finishReason?: string;
+  steeringReplyId?: string;
+  pendingSupplements?: PendingSupplement[];
+  turnEnded?: boolean;
 };
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -81,6 +95,32 @@ function parseApproval(data: StreamEvent['data']): Approval | undefined {
   }) : [];
   if (!string(approval_id) || !string(reply_id) || !calls.length) return undefined;
   return { id: string(approval_id), replyId: string(reply_id), calls };
+}
+
+function parseAskPrompt(data: StreamEvent['data']): AskPrompt | undefined {
+  const id = string(data.external_id);
+  if (!id || !Array.isArray(data.tool_calls) || !data.tool_calls.length) return undefined;
+  const questions: AskQuestion[] = [];
+  for (const call of data.tool_calls) {
+    if (!object(call) || call.name !== 'AskUser' || !string(call.id)) return undefined;
+    let input = call.input;
+    if (typeof input === 'string') {
+      try { input = JSON.parse(input); } catch { return undefined; }
+    }
+    if (!object(input) || !Array.isArray(input.questions) || !input.questions.length) return undefined;
+    for (const value of input.questions) {
+      if (!object(value) || !string(value.question) || !Array.isArray(value.options)) return undefined;
+      const options = value.options.flatMap((option: unknown) => object(option) && string(option.label)
+        ? [{ label: string(option.label), description: string(option.description), preview: string(option.preview) }]
+        : []);
+      if (options.length < 2 || options.length !== value.options.length) return undefined;
+      questions.push({
+        callId: string(call.id), question: string(value.question),
+        context: string(value.context), multiSelect: value.multi_select === true, options,
+      });
+    }
+  }
+  return { id, questions };
 }
 
 export async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamEvent> {
@@ -124,7 +164,7 @@ export async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenera
 }
 
 async function submitInput(session: ChatSession, input: ChatInput, signal: AbortSignal): Promise<string> {
-  const operation = input.type === 'message' ? '诊断请求' : '审核提交';
+  const operation = { message: '诊断请求', approval: '审核提交', external: '答复提交' }[input.type];
   let response: Response;
   try {
     response = await fetch('/api/chat/', {
@@ -196,6 +236,30 @@ export async function confirmTool(session: ChatSession, approvalId: string, conf
   await submitInput(session, { type: 'approval', approval_id: approvalId, confirmed }, signal);
 }
 
+export async function answerAskUser(session: ChatSession, externalId: string, answers: ExternalAnswerGroup[], signal: AbortSignal): Promise<void> {
+  await submitInput(session, { type: 'external', external_id: externalId, answers }, signal);
+}
+
+export async function steerChat(session: ChatSession, replyId: string, text: string, signal: AbortSignal): Promise<string> {
+  let response: Response;
+  try {
+    response = await fetch('/api/chat/steer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...session, reply_id: replyId, text }),
+      signal,
+    });
+  } catch {
+    throw new ChatError('连接中断，无法确认补充信息是否已提交。');
+  }
+  const payload: unknown = await response.json().catch(() => null);
+  if (response.status === 202 && object(payload) && string(payload.steering_id)) return string(payload.steering_id);
+  if (response.status === 409) {
+    throw new ChatError((object(payload) && string(payload.detail)) || 'Agent 当前无法接收补充信息。', 409);
+  }
+  throw new ChatError((object(payload) && string(payload.detail)) || '提交补充信息失败，草稿已保留。', response.status);
+}
+
 function updateTool(
   reply: Reply, key: string, change: Partial<ToolStep> | ((tool: ToolStep) => Partial<ToolStep>),
 ): Reply {
@@ -224,7 +288,7 @@ export function waitForApproval(reply: Reply, approval: Approval): Reply {
   const updated = approval.calls.reduce((current, call) => updateTool(current, `${approval.replyId}:${call.id}`, {
     name: call.name, input: call.input, status: 'waiting',
   }), reply);
-  return { ...updated, status: 'waiting', approval, error: undefined };
+  return { ...updated, status: 'waiting', approval, error: undefined, steeringReplyId: approval.replyId };
 }
 
 export function failReply(reply: Reply, error: string): Reply {
@@ -234,10 +298,13 @@ export function failReply(reply: Reply, error: string): Reply {
       status: 'failed',
     }), reply)
     : reply;
-  return { ...updated, status: 'error', approval: undefined, error };
+  const blocks = updated.turnEnded ? updated.blocks.map((block) => block.kind === 'progress' ? {
+    ...block, tools: block.tools.map((tool) => tool.status === 'awaiting_answer' ? { ...tool, status: 'failed' as const } : tool),
+  } : block) : updated.blocks;
+  return { ...updated, blocks, status: 'error', approval: undefined, error };
 }
 
-export function restoreReply(turn: SavedTurn, active: boolean): Reply {
+export function restoreReply(turn: SavedTurn, active: boolean, cached?: Reply): Reply {
   let reply: Reply = { id: turn.id, question: turn.question, blocks: [], status: 'streaming' };
   for (const event of turn.events) {
     reply = applyEvent(reply, event);
@@ -248,7 +315,22 @@ export function restoreReply(turn: SavedTurn, active: boolean): Reply {
       reply = failReply(reply, string(event.data.message) || '诊断失败。');
     }
   }
-  return active || reply.status === 'error' ? reply : { ...reply, status: 'done', approval: undefined };
+  if (!active) {
+    return {
+      ...reply, status: reply.status === 'error' ? 'error' : 'done', approval: undefined, askPrompt: undefined,
+      turnEnded: true, steeringReplyId: undefined, pendingSupplements: undefined,
+    };
+  }
+  // A newly started reply has a local React ID until it is restored from the server.
+  const knownReplyId = cached?.steeringReplyId;
+  const sameTurn = cached?.id === turn.id || Boolean(knownReplyId && (
+    reply.steeringReplyId === knownReplyId || turn.events.some((event) => event.data.reply_id === knownReplyId)
+  ));
+  if (sameTurn && !reply.turnEnded) {
+    reply.pendingSupplements = cached?.pendingSupplements?.filter(({ id }) =>
+      !reply.blocks.some((block) => block.kind === 'steering' && block.id === id));
+  }
+  return reply;
 }
 
 function putBlock(reply: Reply, block: ReplyBlock): Reply {
@@ -283,6 +365,30 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
   const { name, data } = event;
   const replyId = string(data.reply_id);
   const blockId = string(data.block_id);
+  // A chat_error without a cursor can indicate an expired replay rather than a finished turn.
+  if (name === 'done' || (name === 'chat_error' && event.id)) {
+    return { ...reply, turnEnded: true, steeringReplyId: undefined, pendingSupplements: undefined, askPrompt: undefined };
+  }
+  if (name === 'REQUIRE_EXTERNAL_EXECUTION') {
+    const askPrompt = parseAskPrompt(data);
+    if (!askPrompt) return { ...reply, status: 'waiting', error: '服务返回了无法显示的提问。' };
+    const callIds = new Set(askPrompt.questions.map((question) => question.callId));
+    const updated = [...callIds].reduce((current, id) => updateTool(current, `${replyId}:${id}`, {
+      name: '询问用户', status: 'awaiting_answer',
+    }), reply);
+    return { ...updated, status: 'waiting', askPrompt, error: undefined };
+  }
+  if (name === 'EXTERNAL_EXECUTION_RESULT' && reply.askPrompt && reply.askPrompt.id === data.external_id) {
+    const callIds = new Set(reply.askPrompt.questions.map((question) => question.callId));
+    const updated = [...callIds].reduce((current, id) => updateTool(current, `${replyId}:${id}`, { status: 'done' }), reply);
+    return { ...updated, status: 'streaming', askPrompt: undefined, error: undefined };
+  }
+  if (name === 'REPLY_START' && replyId) {
+    return { ...reply, steeringReplyId: replyId };
+  }
+  if (name === 'CUSTOM' && data.name === 'steering_open' && object(data.value) && string(data.value.reply_id)) {
+    return { ...reply, steeringReplyId: string(data.value.reply_id) };
+  }
   const blockEvent = /^(TEXT|THINKING|DATA)_BLOCK_(START|DELTA|END)$/.exec(name);
   if (blockId && blockEvent) {
     const [, family, phase] = blockEvent;
@@ -301,6 +407,14 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
   }
   if (blockId && name === 'HINT_BLOCK') {
     if (isRuntimeStateSource(data.source)) return reply;
+    if (data.source === 'steering' && blockId.endsWith(':0') && Array.isArray(data.hint)) {
+      const text = data.hint.map((part: unknown) => object(part) && part.type === 'text' ? string(part.text) : '').join('');
+      if (text) {
+        const id = blockId.slice(0, -2);
+        const pendingSupplements = reply.pendingSupplements?.filter((item) => item.id !== id);
+        return putBlock({ ...reply, pendingSupplements }, { kind: 'steering', key: `${replyId}:hint:${blockId}`, id, text });
+      }
+    }
     return putBlock(reply, {
       kind: 'hint', key: `${replyId}:hint:${blockId}`, source: string(data.source), content: data.hint,
     });
@@ -344,8 +458,16 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
     });
   }
   if (name === 'TOOL_RESULT_END') {
+    const metadata = object(data.metadata) ? data.metadata : undefined;
+    const backgroundTaskId = string(metadata?.background_task_id);
+    if (metadata?.tool_state === 'running' && backgroundTaskId) {
+      return updateTool(reply, key, { status: 'running', backgroundTaskId, output: undefined });
+    }
     const state = string(data.state).toLowerCase();
-    return updateTool(reply, key, { status: state === 'success' || state === 'completed' ? 'done' : state === 'denied' ? 'denied' : 'failed' });
+    return updateTool(reply, key, {
+      backgroundTaskId: undefined,
+      status: state === 'success' || state === 'completed' ? 'done' : state === 'denied' ? 'denied' : 'failed',
+    });
   }
   return reply;
 }

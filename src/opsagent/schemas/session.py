@@ -1,21 +1,13 @@
-import asyncio
-from collections import deque
-from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any, Literal
 
+from agentscope.message import ToolCallBlock
 from pydantic import BaseModel, Field
 from sqlalchemy import Index, String
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.opsagent.database.base import Base
-
-if TYPE_CHECKING:
-    from agentscope.agent import Agent
-
-    from src.opsagent.agent.operation.agent import ApprovalRequest
-
 
 SessionKey = tuple[str, str]
 
@@ -59,34 +51,82 @@ class SessionDetail(SessionSummary):
     after: int = 0
 
 
-@dataclass
-class PendingApproval:
+class ApprovalRecord(BaseModel):
     id: str
-    request: "ApprovalRequest"
-    timeout: asyncio.TimerHandle
+    reply_id: str
+    calls: list[ToolCallBlock]
+    ai_decisions: list[bool]
+    expires_at: datetime
+
+    @property
+    def human_calls(self) -> list[ToolCallBlock]:
+        return [call for call, approved in zip(self.calls, self.ai_decisions, strict=True) if not approved]
+
+class ExternalAnswer(BaseModel):
+    # 对应 AskUserAnswer.question，必须与提问原文一致，SDK 靠它关联问题
+    question: str
+    # 用户选中的选项 label，多选时多个
+    selected: list[str] = Field(default_factory=list)
+    # 用户选择"其他"时填的自由文本
+    other: str | None = None
+
+class ExternalCallAnswer(BaseModel):
+    # 对应 calls 里某个工具调用的 id
+    call_id: str
+    # 这次调用包含的 1~4 个问题的答案
+    answers: list[ExternalAnswer]
+
+class ExternalRecord(BaseModel):
+    # 请求唯一 ID：提交答案时校验归属、防重复、防过期
+    id: str
+    # 挂起时的回复 ID，构造 ExternalExecutionResultEvent 时必带
+    reply_id: str
+    # 待外部执行的工具调用（工具名、id、input 里的 questions/options）
+    calls: list[ToolCallBlock]
+    # 超时时刻，复用 due 集合做超时兜底
+    expires_at: datetime
+    # 用户答案，未提交时为 None；按 call 分组
+    answers: list[ExternalCallAnswer] | None = None
+class Trigger(BaseModel):
+    """一次诊断轮次的触发器：标识"由谁、为何"唤醒该会话运行。
+
+    每次入队（普通消息或审批恢复）都会生成新的 id，用于执行权校验，
+    避免过期或重复的调度写入当前状态。
+    """
+
+    # 触发器唯一标识，每次入队重新生成，用于执行权校验
+    id: str
+    # 触发类型：message 为普通用户消息，resume 为审批结果恢复
+    kind: Literal["message", "resume", "external"]
+    # 所属项目与会话，组合成运行时存储的隔离键
+    project_id: str
+    session_id: str
+    # 对应的轮次 ID，与 turn.id 一起判断触发器是否仍属于当前轮
+    turn_id: str
+    # 审批恢复时的用户结论：True 同意执行，False 拒绝；普通消息触发时为 None
+    confirmed: bool | None = None
+    external_id: str | None = None
+
+    @property
+    def key(self) -> SessionKey:
+        """返回 (项目, 会话) 组合键"""
+        return self.project_id, self.session_id
 
 
-@dataclass
-class Session:
-    """进程内的诊断与会话事件缓存，供命令接口和 SSE 共用。"""
+class SessionRun(BaseModel):
+    """一次轮次的 Redis 运行记录。历史与公开事件单独保存。"""
 
-    # 已发布事件的环形缓冲，供断线重连时按游标回放。
-    events: deque[tuple[int, ChatEvent]]
-    turn: ChatTurn | None = None
-    saved_state: dict[str, Any] | None = None
-    # 当前轮次的 Agent 实例；等待审批时保留该实例，审批通过后用同一状态续跑，轮次结束或会话回收时置空。
-    agent: "Agent | None" = None
-    # 正在执行的诊断后台任务；不为空表示有轮次在跑，用于拒绝同一会话的并发提交。
-    task: asyncio.Task[None] | None = None
-    # 写入会话摘要并登记后台任务期间，拒绝同一会话的并发提交。
-    submit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # 当前挂起的人工审批；不为空表示本轮暂停在审批点，超时或已处理后清空。
-    approval: PendingApproval | None = None
-    # 已发布事件的最大游标，单调递增；提交接口把它返回给前端，作为事件流的起始位置。
-    cursor: int = 0
-    # 新事件到达时被置位的唤醒信号，让 SSE 订阅者立即醒来；每次发布后会替换成新的 Event。
-    changed: asyncio.Event = field(default_factory=asyncio.Event)
-    # 当前正在读取该会话事件流的连接数；只有归零后才会考虑回收会话。
-    subscribers: int = 0
-    # 空闲回收定时器；会话既无任务、无审批、无订阅者时启动，到期后从会话注册表中删除。
-    cleanup: asyncio.TimerHandle | None = None
+    # 当前生效的触发器；审批恢复时会被替换为新的 resume 触发器
+    trigger: Trigger
+    # 本轮对话信息（问题、创建时间、已产生的事件）
+    turn: ChatTurn
+    # 本轮事件的起始游标，事件流中 after 之后的事件才属于本轮
+    after: int
+    # 运行阶段：queued 待调度 / running 执行中 / waiting_approval 等待人工审批
+    phase: Literal["queued", "running", "waiting_approval","waiting_external"] = "queued"
+    # 挂起审批时保存的 Agent 快照，用于恢复后续跑
+    agent_state: dict[str, Any] | None = None
+    # 当前待人工确认的审批记录，无审批时为 None
+    approval: ApprovalRecord | None = None
+    # 询问用户
+    external: ExternalRecord | None = None
