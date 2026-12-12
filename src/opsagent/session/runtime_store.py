@@ -2,7 +2,7 @@
 
 import json
 from datetime import datetime, timezone
-from typing import Literal, TypeGuard
+from typing import Literal, TypeGuard, overload
 from uuid import uuid4
 
 from agentscope.tool import AskUserParams
@@ -10,7 +10,8 @@ from redis.asyncio import Redis
 
 from src.opsagent.schemas.chat import ApprovalInput, ChatConflict, ExternalInput
 from src.opsagent.schemas.session import (
-    ApprovalRecord, ChatEvent, ChatTurn, ExternalAnswer, ExternalCallAnswer, ExternalRecord, SessionKey, SessionRun, Trigger,
+    ApprovalRecord, ChatEvent, ChatTurn, EnqueueReceipt, ExternalAnswer, ExternalCallAnswer,
+    ExternalRecord, ScheduledInspection, SessionKey, SessionRun, Trigger,
 )
 
 HISTORY_PREFIX = "opsagent:session:"
@@ -125,21 +126,46 @@ class SessionStore:
     def __init__(self, redis: Redis):
         self.redis = redis
 
-    async def enqueue_message(self, key: SessionKey, question: str) -> int:
-        """提交一条普通用户消息，生成新一轮诊断任务并放入待调度集合。
+    @overload
+    async def enqueue_message(self, key: SessionKey, question: str) -> int: ...
 
-        参数:
-            key: (project_id, session_id) 组合键，用于隔离不同会话的运行时数据
-            question: 用户本轮提问
-        返回:
-            本轮事件的起始游标 after，前端可用它从该位置开始回放事件
-        """
+    @overload
+    async def enqueue_message(
+        self, key: SessionKey, question: str, *, source: Literal["scheduled"],
+        fire_id: str, task_snapshot: str,
+    ) -> EnqueueReceipt: ...
+
+    async def enqueue_message(
+        self, key: SessionKey, question: str, *, source: Literal["user", "scheduled"] = "user",
+        fire_id: str | None = None, task_snapshot: str | None = None,
+    ) -> int | EnqueueReceipt:
+        """普通消息返回事件游标，定时消息按 fire_id 返回可重试的入队回执。"""
+        scheduled = None
+        receipt_key = None
+        if source == "scheduled":
+            if not fire_id or not task_snapshot or not task_snapshot.strip():
+                raise ValueError("定时入队需要 fire_id 和任务描述快照")
+            scheduled = ScheduledInspection(fire_id=fire_id, task_snapshot=task_snapshot)
+            # 每个 fire 一条回执键：重投时先查它，命中直接返回原回执，实现幂等 保存EnqueueReceipt
+            receipt_key = f"opsagent:runtime:schedule-receipt:{fire_id}"
 
         # 事务回调：pipe 由 redis.transaction 创建并以 WATCH 模式传入。
         # 回调内 multi() 之前的读命令会立即执行并返回真实结果，
         # multi() 之后的写命令先缓冲，等回调返回后由 transaction 统一 EXEC；
         # 期间被 WATCH 的键一旦被其他客户端改动，EXEC 失败并自动重跑整个回调。
         async def accept(pipe):
+            # 回执独立于 run 和历史保留期，轮次结束后补投仍返回原回执。
+            if receipt_key is not None:
+                # 定时入队先查回执：该 fire 已成功入队过（含上次入队成功但回写 MySQL 前崩溃的场景），
+                # 直接返回原回执，不再创建新轮次，保证重投/补投不产生重复会话
+                raw_receipt = await pipe.get(receipt_key)
+                if raw_receipt is not None:
+                    receipt = EnqueueReceipt.model_validate_json(raw_receipt)
+                    # 回执归属校验：fire 绑定的会话必须与本次请求一致，
+                    # 防止 fire_id 被错配到其他会话后静默串数据
+                    if (receipt.project_id, receipt.session_id) != key:
+                        raise ChatConflict("该定时触发已绑定其他会话。")
+                    return receipt
             # 1. 单轮串行校验：run 键存在说明该会话已有轮次（排队/执行/等审批），直接拒绝
             if await pipe.exists(_run_key(key)):
                 raise ChatConflict("此会话已有诊断在进行中。")
@@ -149,7 +175,7 @@ class SessionStore:
             now = datetime.now(timezone.utc)
             turn = ChatTurn(id=str(uuid4()), question=question, created_at=now)
             run = SessionRun(
-                trigger=self._trigger(key, turn.id, "message"), turn=turn, after=after,
+                trigger=self._trigger(key, turn.id, "message"), turn=turn, after=after, scheduled=scheduled,
             )
             # 4. 进入事务模式：以下命令不再立即执行，而是缓冲到 EXEC 时一次性提交
             pipe.multi()
@@ -161,12 +187,21 @@ class SessionStore:
             # 4.3 以当前时间戳作为 score 写入 due 有序集合，
             #     调度器扫描 due 时即可发现并认领这个待执行会话
             pipe.zadd(_DUE, {_member(key): now.timestamp()})
-            # 5. 回调返回值，最终由 transaction 透传给调用方
-            return after
+            # 普通用户消息只需返回事件游标，无回执概念
+            if receipt_key is None:
+                return after
+            # 首次定时入队：回执与 run、due 在同一事务写入，要么一起成功要么一起失败，
+            # 不会出现"入队成功但回执丢失"导致重投时重复建轮次
+            receipt = EnqueueReceipt(project_id=key[0], session_id=key[1], turn_id=turn.id, after=after)
+            pipe.set(receipt_key, receipt.model_dump_json())
+            return receipt
 
-        # 传入的 _run_key / _stream_key 会被 WATCH：
-        # 若在 EXEC 前被其他客户端改动，transaction 会抛 WatchError 并自动重跑 accept
-        return await self.redis.transaction(accept, _run_key(key), _stream_key(key), value_from_callable=True)
+        watched_keys = [_run_key(key), _stream_key(key)]
+        if receipt_key is not None:
+            # 回执键一并 WATCH：并发重投时若其他实例已写入回执，
+            # EXEC 失败自动重试，重试后命中上面的回执分支直接返回，而不是重复建轮次
+            watched_keys.append(receipt_key)
+        return await self.redis.transaction(accept, *watched_keys, value_from_callable=True)
 
     async def enqueue_resume(self, key: SessionKey, input: ApprovalInput | ExternalInput) -> int:
         """提交人工审批结果，校验通过后把该轮改回待调度以继续执行。

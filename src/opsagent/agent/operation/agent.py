@@ -21,16 +21,20 @@ from agentscope.state import AgentState
 from agentscope.tool import Bash, Edit, Read, Toolkit, Write, ToolBase, AskUser, PowerShell, Glob, Grep
 
 from src.opsagent.agent.operation.approval_agent import approval_tool_call
-from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt
+from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt, SCHEDULED_SYSTEM_PROMPT
 from src.opsagent.repositories import project_repository
 from src.opsagent.runtime.steering import agent_session_id
+from src.opsagent.schemas.profile import ProjectProfile
 from src.opsagent.schemas.project import Project
+from src.opsagent.schemas.session import SessionRun
 from src.opsagent.tools.background_tools import (
     BackgroundTools,
     SleepTestOffloadMiddleware,
     WaitForBackgroundToolsMiddleware,
     build_sleep_test_tool,
 )
+from src.opsagent.tools.environment import Environment
+from src.opsagent.tools.inspection_tools import ReadProjectLogs, GetContainerStatus
 
 # 单个工具调用的 AI 初审超时时间，超时视为未通过并转人工。
 AI_APPROVAL_TIMEOUT_SECONDS = 15
@@ -147,6 +151,48 @@ def _build_agent(
         ),
         # 启用 Steering，允许在运行中注入用户引导消息。
         middlewares=middlewares,
+    )
+async def load_scheduled_agent(env:Environment,profile:ProjectProfile) -> Agent:
+    # 必须构造状态实例，直接给 AgentState 类赋值会污染全局类属性
+    state = AgentState()
+    # 只读模式：读类工具与可识别的只读命令自动放行，写操作直接拒绝；
+    # 不能用 DEFAULT，无人值守下工具调用会挂起等待人工审批
+    state.permission_context = PermissionContext(mode=PermissionMode.DONT_ASK)
+    return Agent(
+        # Agent 名称，仅用于标识。
+        name="Scheduled-Agent",
+        system_prompt=SCHEDULED_SYSTEM_PROMPT,
+        # 诊断系统提示词，项目档案作为背景注入。
+        # 模型客户端，配置全部来自环境变量。
+        model=OpenAIChatModel(
+            # 模型凭据，同样来自环境变量，避免写死在代码里。
+            credential=OpenAICredential(
+                # 模型服务 API Key。
+                api_key=os.getenv("ZHIPU_API_KEY"),
+                # 模型服务地址。
+                base_url=os.getenv("ZHIPU_BASE_URL"),
+            ),
+            # 使用的模型名称。
+            model=os.getenv("ZHIPU_MODEL"),
+        ),
+        # 恢复出来的会话状态。
+        state=state,
+        # 可用工具集合：只读模式下仅保留读类工具与可识别只读命令的 Bash
+        toolkit=Toolkit(tools=[
+            ReadProjectLogs(env, profile),
+            GetContainerStatus(env, profile),
+        ]),
+        # 上下文压缩配置，避免长会话撑爆模型窗口。
+        context_config=ContextConfig(
+            # 使用 70% 上下文时触发压缩。
+            trigger_ratio=0.7,
+            # 压缩后保留最近 20% 的内容。
+            reserve_ratio=0.2,
+            # 工具结果超过 1000 token 时截断。
+            tool_result_limit=1000,
+            # 最多保留 5 张图片。
+            max_image_num=5,
+        ),
     )
 
 
