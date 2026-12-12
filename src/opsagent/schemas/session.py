@@ -113,6 +113,18 @@ class Trigger(BaseModel):
         return self.project_id, self.session_id
 
 
+class ScheduledInspection(BaseModel):
+    fire_id: str
+    task_snapshot: str = Field(min_length=1)
+
+
+class EnqueueReceipt(BaseModel):
+    project_id: str
+    session_id: str
+    turn_id: str
+    after: int
+
+
 class SessionRun(BaseModel):
     """一次轮次的 Redis 运行记录。历史与公开事件单独保存。"""
 
@@ -122,6 +134,8 @@ class SessionRun(BaseModel):
     turn: ChatTurn
     # 本轮事件的起始游标，事件流中 after 之后的事件才属于本轮
     after: int
+    # 定时巡检的触发 ID 和任务描述快照随轮次持久化。
+    scheduled: ScheduledInspection | None = None
     # 运行阶段：queued 待调度 / running 执行中 / waiting_approval 等待人工审批
     phase: Literal["queued", "running", "waiting_approval","waiting_external"] = "queued"
     # 挂起审批时保存的 Agent 快照，用于恢复后续跑

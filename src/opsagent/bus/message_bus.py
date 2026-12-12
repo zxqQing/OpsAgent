@@ -1,6 +1,7 @@
 import asyncio
 
 from src.opsagent.schemas.chat import ChatAccepted, ChatRequest, MessageInput
+from src.opsagent.schemas.session import EnqueueReceipt, SessionKey
 from src.opsagent.session.runtime_store import SessionStore
 
 
@@ -29,6 +30,15 @@ class MessageBus:
         # 入队成功后发出唤醒信号，仅作瞬时通知，丢失也不影响正确性
         self.wake()
         return ChatAccepted(after=after)
+
+    async def submit_scheduled(
+        self, key: SessionKey, *, fire_id: str, task_snapshot: str,
+    ) -> EnqueueReceipt:
+        receipt = await self.store.enqueue_message(
+            key, "定时巡检", source="scheduled", fire_id=fire_id, task_snapshot=task_snapshot,
+        )
+        self.wake()
+        return receipt
 
     def wake(self) -> None:
         """唤醒等待中的消费者：置位事件，让 wait 立即返回"""

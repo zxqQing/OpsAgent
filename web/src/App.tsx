@@ -1,6 +1,6 @@
 import { Button, Dropdown, Input, Modal, type MenuProps } from 'antd';
 import {
-  ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CornerDownRight, Ellipsis,
+  ArrowUp, CalendarClock, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CornerDownRight, Ellipsis,
   FileInput, FileText, Folder, FolderOpen, Layers, LoaderCircle, Menu, Plus, Settings, Shield, TriangleAlert, X,
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
@@ -8,6 +8,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import opsAgentAvatar from './assets/opsagent-avatar.png';
 import AskUserPanel from './AskUserPanel';
+import SchedulesPage from './SchedulesPage';
 import { getProjects, type ProjectSummary } from './projects';
 import {
   answerAskUser, applyEvent, confirmTool, failReply, getSession, getSessionList, restoreReply, steerChat, streamChat, subscribeChat, waitForApproval,
@@ -197,6 +198,7 @@ export default function App() {
   const [sendingSupplement, setSendingSupplement] = useState<string>();
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showSchedules, setShowSchedules] = useState(false);
   const [busy, setBusy] = useState(false);
   const running = useRef<AbortController | null>(null);
   const steeringRequest = useRef<AbortController | null>(null);
@@ -281,10 +283,10 @@ export default function App() {
     };
   }, [projectId, listRetry]);
   useLayoutEffect(() => {
-    if (stickToEnd.current && viewport.current) {
+    if (!showSchedules && stickToEnd.current && viewport.current) {
       viewport.current.scrollTop = activeId ? viewport.current.scrollHeight : 0;
     }
-  }, [activeId, session, sendingSupplement, steeringOutbox.length]);
+  }, [activeId, session, sendingSupplement, showSchedules, steeringOutbox.length]);
 
   function updateReply(session: ChatSession, replyId: string, update: (reply: Reply) => Reply) {
     setSessions((items) => items.map((item) => item.id === session.session_id && item.projectId === session.project_id
@@ -511,9 +513,12 @@ export default function App() {
   };
 
   function renderSession(item: SessionSummary) {
-    const active = item.session_id === activeId;
+    const active = !showSchedules && item.session_id === activeId;
     return <button key={item.session_id} type="button" className={`session${active ? ' active' : ''}`}
-      aria-current={active ? 'true' : undefined} onClick={() => selectSession(item.session_id)} title={item.title}>
+      aria-current={active ? 'true' : undefined} onClick={() => {
+        setShowSchedules(false);
+        selectSession(item.session_id);
+      }} title={item.title}>
       {item.title}
     </button>;
   }
@@ -529,8 +534,20 @@ export default function App() {
         </button>
         <button type="button" className="icon-button mobile-close" aria-label="关闭侧栏" onClick={() => setDrawerOpen(false)}><X size={20} /></button>
       </div>
-      <button type="button" className="new-chat" onClick={() => { selectSession(); composer.current?.focus(); }} aria-label="新聊天" title="新聊天">
+      <button type="button" className="new-chat" onClick={() => {
+        setShowSchedules(false);
+        selectSession();
+        requestAnimationFrame(() => composer.current?.focus());
+      }} aria-label="新聊天" title="新聊天">
         <Plus size={20} /><span className="rail-label">新聊天</span>
+      </button>
+      <button className="nav-item schedule-nav" type="button" aria-label="定时任务" title="定时任务"
+        aria-current={showSchedules ? 'page' : undefined} onClick={() => {
+          setComposerProjectOpen(false);
+          setDrawerOpen(false);
+          setShowSchedules(true);
+        }}>
+        <CalendarClock size={19} aria-hidden="true" /><span className="rail-label">定时任务</span>
       </button>
       <Dropdown menu={projectMenu} trigger={['click']} placement="bottomLeft">
         <button className="nav-item project-archive" type="button" aria-label="项目档案" aria-haspopup="menu" title="项目档案">
@@ -578,7 +595,8 @@ export default function App() {
       <div className="sidebar-foot"><button type="button" className="nav-item" title="设置" aria-label="设置" onClick={openSettings}><Settings size={22} /><span className="rail-label">设置</span></button></div>
     </aside>
 
-    <main className={`main${activeId ? '' : ' is-empty'}`}>
+    {showSchedules && <SchedulesPage projects={projectRows} currentProject={currentProject} onOpenSidebar={() => setDrawerOpen(true)} />}
+    <main className={`main${activeId ? '' : ' is-empty'}`} hidden={showSchedules}>
       <header className="topbar">
         <button type="button" className="icon-button mobile-menu" aria-label="打开侧栏" onClick={() => setDrawerOpen(true)}><Menu size={22} /></button>
         <Dropdown menu={projectMenu} trigger={['click']} placement="bottomLeft">

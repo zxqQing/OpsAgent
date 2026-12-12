@@ -10,6 +10,9 @@ from numpy.ma.extras import stack
 from src.opsagent.agent.operation.chat import finish_turn, run_session
 from src.opsagent.bus.message_bus import MessageBus
 from src.opsagent.config import redis
+from src.opsagent.schedule.dispatcher import ScheduleDispatcher
+from src.opsagent.schedule.inspection import run_scheduled_session
+from src.opsagent.schedule.notification_dispatcher import notification_lifespan
 from src.opsagent.schemas.session import SessionKey, SessionRun
 from src.opsagent.session.session_service import get_session_store
 from contextlib import  asynccontextmanager
@@ -142,6 +145,10 @@ class Dispatcher:
     async def _execute(self, run: SessionRun) -> None:
         """执行单个会话的轮次，直到阻塞点（审批/后台任务）或结束"""
         try:
+            if run.scheduled is not None:
+                # 巡检轮次：共用执行链路，结束后按 fire_id 回写结果、关闭 fire
+                await run_scheduled_session(self.bus.store, run)
+                return
             await run_session(
                 self.bus.store,
                 run,
@@ -174,7 +181,10 @@ async def chat_lifespan(app: FastAPI):
         app.state.sdk_bus = sdk_bus
         app.state.background_task_manager = manager
 
+        await stack.enter_async_context(notification_lifespan())
         await stack.enter_async_context(
             Dispatcher(bus, background_tools=BackgroundTools(sdk_bus, manager)),
         )
+        # 新增：先停任务来源、后停执行器，退出顺序由 AsyncExitStack 保证
+        await stack.enter_async_context(ScheduleDispatcher(bus))
         yield
