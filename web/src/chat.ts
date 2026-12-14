@@ -11,7 +11,15 @@ export type AskQuestion = { callId: string; question: string; context: string; m
 export type AskPrompt = { id: string; questions: AskQuestion[] };
 
 export type ToolCall = { id: string; name: string; input: unknown };
-export type Approval = { id: string; replyId: string; calls: ToolCall[]; submitting?: boolean; error?: string };
+export type Approval = {
+  id: string;
+  replyId: string;
+  calls: ToolCall[];
+  agentName?: string;
+  expiresAt?: number;
+  submitting?: boolean;
+  error?: string;
+};
 export type ToolStatus = 'queued' | 'waiting' | 'awaiting_answer' | 'allowed' | 'running' | 'done' | 'denied' | 'failed';
 
 type TextBlock = { kind: 'text' | 'thinking'; key: string; text: string; complete: boolean };
@@ -50,7 +58,7 @@ export type Reply = {
   question: string;
   blocks: ReplyBlock[];
   status: 'streaming' | 'waiting' | 'done' | 'error';
-  approval?: Approval;
+  approvals?: Approval[];
   askPrompt?: AskPrompt;
   error?: string;
   finishReason?: string;
@@ -94,7 +102,12 @@ function parseApproval(data: StreamEvent['data']): Approval | undefined {
     return [{ id: string(call.id), name: string(call.name), input: call.input }];
   }) : [];
   if (!string(approval_id) || !string(reply_id) || !calls.length) return undefined;
-  return { id: string(approval_id), replyId: string(reply_id), calls };
+  const expiresAt = Date.parse(string(data.expires_at));
+  return {
+    id: string(approval_id), replyId: string(reply_id), calls,
+    agentName: string(data.agent_name) || undefined,
+    expiresAt: Number.isFinite(expiresAt) ? expiresAt : undefined,
+  };
 }
 
 function parseAskPrompt(data: StreamEvent['data']): AskPrompt | undefined {
@@ -285,23 +298,42 @@ function updateTool(
 }
 
 export function waitForApproval(reply: Reply, approval: Approval): Reply {
+  if (reply.turnEnded || reply.approvals?.some(({ id }) => id === approval.id)) return reply;
   const updated = approval.calls.reduce((current, call) => updateTool(current, `${approval.replyId}:${call.id}`, {
     name: call.name, input: call.input, status: 'waiting',
   }), reply);
-  return { ...updated, status: 'waiting', approval, error: undefined, steeringReplyId: approval.replyId };
+  return { ...updated, status: 'waiting', approvals: [...(reply.approvals ?? []), approval], error: undefined };
+}
+
+function removeApproval(reply: Reply, approvalId: string): Reply {
+  if (!reply.approvals?.some(({ id }) => id === approvalId)) return reply;
+  const approvals = reply.approvals.filter(({ id }) => id !== approvalId);
+  return { ...reply, approvals, status: approvals.length || reply.askPrompt ? 'waiting' : 'streaming' };
+}
+
+function markApprovalFailed(reply: Reply, approval: Approval): Reply {
+  return approval.calls.reduce((current, call) => updateTool(current, `${approval.replyId}:${call.id}`, {
+    status: 'failed',
+  }), reply);
+}
+
+export function dismissApproval(reply: Reply, approvalId: string): Reply {
+  const approval = reply.approvals?.find(({ id }) => id === approvalId);
+  return approval ? removeApproval(markApprovalFailed(reply, approval), approvalId) : reply;
+}
+
+export function expireApprovals(reply: Reply, now: number): Reply {
+  return (reply.approvals ?? []).reduce((current, approval) =>
+    approval.expiresAt !== undefined && approval.expiresAt <= now ? dismissApproval(current, approval.id) : current,
+  reply);
 }
 
 export function failReply(reply: Reply, error: string): Reply {
-  const approval = reply.approval;
-  const updated = approval
-    ? approval.calls.reduce((current, call) => updateTool(current, `${approval.replyId}:${call.id}`, {
-      status: 'failed',
-    }), reply)
-    : reply;
+  const updated = (reply.approvals ?? []).reduce(markApprovalFailed, reply);
   const blocks = updated.turnEnded ? updated.blocks.map((block) => block.kind === 'progress' ? {
     ...block, tools: block.tools.map((tool) => tool.status === 'awaiting_answer' ? { ...tool, status: 'failed' as const } : tool),
   } : block) : updated.blocks;
-  return { ...updated, blocks, status: 'error', approval: undefined, error };
+  return { ...updated, blocks, status: 'error', approvals: undefined, error };
 }
 
 export function restoreReply(turn: SavedTurn, active: boolean, cached?: Reply): Reply {
@@ -317,7 +349,7 @@ export function restoreReply(turn: SavedTurn, active: boolean, cached?: Reply): 
   }
   if (!active) {
     return {
-      ...reply, status: reply.status === 'error' ? 'error' : 'done', approval: undefined, askPrompt: undefined,
+      ...reply, status: reply.status === 'error' ? 'error' : 'done', approvals: undefined, askPrompt: undefined,
       turnEnded: true, steeringReplyId: undefined, pendingSupplements: undefined,
     };
   }
@@ -381,7 +413,7 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
   if (name === 'EXTERNAL_EXECUTION_RESULT' && reply.askPrompt && reply.askPrompt.id === data.external_id) {
     const callIds = new Set(reply.askPrompt.questions.map((question) => question.callId));
     const updated = [...callIds].reduce((current, id) => updateTool(current, `${replyId}:${id}`, { status: 'done' }), reply);
-    return { ...updated, status: 'streaming', askPrompt: undefined, error: undefined };
+    return { ...updated, status: reply.approvals?.length ? 'waiting' : 'streaming', askPrompt: undefined, error: undefined };
   }
   if (name === 'REPLY_START' && replyId) {
     return { ...reply, steeringReplyId: replyId };
@@ -427,9 +459,7 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
         confirmed: result.confirmed, status: result.confirmed ? 'allowed' : 'denied',
       });
     }, reply);
-    return reply.approval?.id === data.approval_id
-      ? { ...updated, status: 'streaming', approval: undefined, error: undefined }
-      : updated;
+    return removeApproval(updated, string(data.approval_id));
   }
   const toolId = string(data.tool_call_id);
   if (!toolId) return reply;

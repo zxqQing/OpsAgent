@@ -251,6 +251,8 @@ pre, .markdown code { font-family: Consolas, 'Cascadia Mono', monospace; }
 .approval-list li + li { border-top: 1px solid var(--line); padding-top: 12px; }
 .approval-list h3 { margin: 0 0 6px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 15px; font-weight: 400; overflow-wrap: anywhere; }
 .approval-list pre { margin: 0; }
+.approval-agent { margin: 0 0 8px; color: var(--secondary); font-size: 13px; overflow-wrap: anywhere; }
+.approval-queue { flex: none; color: var(--secondary); font-size: 13px; }
 .approval-status { margin: 0 auto 0 0; color: var(--secondary); font-size: 13px; }
 
 @media (max-width: 990px) {

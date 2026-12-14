@@ -7,6 +7,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 
 from agentscope.agent import Agent, ContextConfig
+from agentscope.app.message_bus import MessageBus as AgentMessageBus
 from agentscope.app.middleware import InboxMiddleware
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
@@ -21,18 +22,14 @@ from agentscope.state import AgentState
 from agentscope.tool import Bash, Edit, Read, Toolkit, Write, ToolBase, AskUser, PowerShell, Glob, Grep
 
 from src.opsagent.agent.operation.approval_agent import approval_tool_call
+from src.opsagent.bus.message_bus import MessageBus
 from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt, SCHEDULED_SYSTEM_PROMPT
 from src.opsagent.repositories import project_repository
 from src.opsagent.runtime.steering import agent_session_id
 from src.opsagent.schemas.profile import ProjectProfile
 from src.opsagent.schemas.project import Project
 from src.opsagent.schemas.session import SessionRun
-from src.opsagent.tools.background_tools import (
-    BackgroundTools,
-    SleepTestOffloadMiddleware,
-    WaitForBackgroundToolsMiddleware,
-    build_sleep_test_tool,
-)
+from src.opsagent.tools.delegate_agent_tools import DelegateTaskTool, DelegateTaskMiddleware, DelegateInboxMiddleware
 from src.opsagent.tools.environment import Environment
 from src.opsagent.tools.inspection_tools import ReadProjectLogs, GetContainerStatus
 
@@ -72,7 +69,9 @@ async def load_agent(
     *,
     steering: SteeringSource,
     resume: bool = False,
-    background_tools: BackgroundTools | None = None,
+    inbox_bus: AgentMessageBus | None = None,
+    delegate_tool :DelegateTaskTool| None = None,
+    delegate_inbox: DelegateInboxMiddleware | None = None,
 ) -> Agent:
     """从上一轮诊断的状态构建 Agent。"""
     project = await project_repository.get_by_id(project_id)
@@ -88,7 +87,7 @@ async def load_agent(
         state.permission_context = PermissionContext(mode=PermissionMode.DEFAULT)
     key = project_id, session_id
     state.session_id = agent_session_id(key)
-    return _build_agent(state, project, steering=steering,background_tools=background_tools)
+    return _build_agent(state, project, steering=steering, inbox_bus=inbox_bus,delegate_tool=delegate_tool,delegate_inbox=delegate_inbox)
 
 
 def _build_agent(
@@ -96,26 +95,19 @@ def _build_agent(
     project: Project | None,
     *,
     steering: SteeringSource,
-    background_tools: BackgroundTools | None = None,
+    inbox_bus: AgentMessageBus | None = None,
+    delegate_tool :DelegateTaskTool| None = None,
+    delegate_inbox: DelegateInboxMiddleware | None = None,
 ) -> Agent:
     tools: list[ToolBase] = [Bash(),PowerShell(), Read(), Write(), Edit(),Glob(),Grep(),AskUser()]
     middlewares: list[MiddlewareBase] = [SteeringMiddleware(steering)]
-
-    if background_tools is not None:
-        middlewares.append(InboxMiddleware(message_bus=background_tools.bus))
-
-        if project is not None:
-            tools.append(build_sleep_test_tool())
-            middlewares.append(WaitForBackgroundToolsMiddleware(background_tools, user_id=project.id))
-            middlewares.append(
-                SleepTestOffloadMiddleware(
-                    bg_manager=background_tools.manager,
-                    message_bus=background_tools.bus,
-                    user_id=project.id,
-                    agent_id="opsagent-diagnosis",
-                    timeout_secs=2.0,
-                ),
-            )
+    if delegate_tool is not None:
+        tools.append(delegate_tool)
+        middlewares.append(DelegateTaskMiddleware(delegate_tool))
+    if inbox_bus is not None:
+        middlewares.append(InboxMiddleware(message_bus=inbox_bus))
+    if delegate_inbox is not None:
+        middlewares.append(delegate_inbox)
     # 返回新的 Agent 实例，状态从 Redis 恢复。
     return Agent(
         # Agent 名称，仅用于标识。
@@ -196,6 +188,71 @@ async def load_scheduled_agent(env:Environment,profile:ProjectProfile) -> Agent:
     )
 
 
+async def load_delegate_agent(
+    project_id: str,
+    session_id: str,
+    saved_state: dict | None,
+    agent_name:str,
+    *,
+    resume: bool = False,
+) -> Agent:
+    """从子会话的独立状态构建委派 Agent。"""
+    project = await project_repository.get_by_id(project_id)
+    if project is None:
+        raise ValueError("项目不存在")
+
+    internal_session_id = agent_session_id((project_id, session_id))
+    state = (
+        AgentState.model_validate(saved_state)
+        if saved_state is not None
+        else AgentState(session_id=internal_session_id)
+    )
+    state.session_id = internal_session_id
+
+    name = agent_name
+    if resume:
+        # 旧的子 run 可能由通用 Agent 挂起。SDK 按回复作者查找待审批调用。
+        legacy_reply = state.get_reply_message("Agent")
+        if legacy_reply is not None:
+            legacy_reply.name = name
+    else:
+        state.permission_context = PermissionContext(mode=PermissionMode.DEFAULT)
+    tools: list[ToolBase] = [Bash(), PowerShell(), Read(), Write(), Edit(), Glob(), Grep()]
+    return Agent(
+        # Agent 名称，仅用于标识。
+        name=name,
+        # 诊断系统提示词，项目档案作为背景注入。
+        system_prompt=build_diagnosis_system_prompt(project),
+        # 模型客户端，配置全部来自环境变量。
+        model=OpenAIChatModel(
+            # 模型凭据，同样来自环境变量，避免写死在代码里。
+            credential=OpenAICredential(
+                # 模型服务 API Key。
+                api_key=os.getenv("ZHIPU_API_KEY"),
+                # 模型服务地址。
+                base_url=os.getenv("ZHIPU_BASE_URL"),
+            ),
+            # 使用的模型名称。
+            model=os.getenv("ZHIPU_MODEL"),
+        ),
+        # 恢复出来的会话状态。
+        state=state,
+        # 可用工具集合：命令执行和文件读写。
+        toolkit=Toolkit(tools=tools),
+        # 上下文压缩配置，避免长会话撑爆模型窗口。
+        context_config=ContextConfig(
+            # 使用 70% 上下文时触发压缩。
+            trigger_ratio=0.7,
+            # 压缩后保留最近 20% 的内容。
+            reserve_ratio=0.2,
+            # 工具结果超过 1000 token 时截断。
+            tool_result_limit=1000,
+            # 最多保留 5 张图片。
+            max_image_num=5,
+        ),
+    )
+
+
 async def _ai_approves(call: ToolCallBlock) -> bool:
     """让 AI 先做一次初审；调用失败或超时统一转人工。"""
     try:
@@ -218,20 +275,26 @@ async def _ai_approves(call: ToolCallBlock) -> bool:
 
 
 async def agent_loop(
-    agent: Agent, next_input: Msg | UserConfirmResultEvent | ExternalExecutionResultEvent,
-) -> AsyncGenerator[AgentEvent | ApprovalRequest | ExternalRequest, None]:
+    agent: Agent,
+    next_input: Msg | UserConfirmResultEvent | ExternalExecutionResultEvent | None,
+    *,
+    yield_final_msg: bool = False,
+) -> AsyncGenerator[AgentEvent | ApprovalRequest | ExternalRequest | Msg, None]:
     """推进 Agent，直到完成、需要人工审批或需要用户回答。"""
     while True:
         resumed_reply_id = next_input.reply_id if isinstance(next_input, (UserConfirmResultEvent, ExternalExecutionResultEvent)) else None
         # 消费一段 Agent 事件流；提前结束时由 aclosing 负责关闭底层流。
-        async with aclosing(agent.reply_stream(next_input)) as events:
+        async with aclosing(agent.reply_stream(next_input, yield_final_msg=yield_final_msg)) as events:
             async for event in events:
                 # SDK 在恢复流产出首个事件前已经重开追问窗口。
                 if resumed_reply_id is not None:
                     yield CustomEvent(name="steering_open", value={"reply_id": resumed_reply_id})
                     resumed_reply_id = None
-                if not isinstance(event, (Msg, RequireUserConfirmEvent, RequireExternalExecutionEvent)):
-                    yield event
+                if isinstance(event, (RequireUserConfirmEvent, RequireExternalExecutionEvent)):
+                    continue
+                if isinstance(event, Msg) and not yield_final_msg:
+                    continue
+                yield event
         # 同批审批可能在 AskUser 恢复前已发出，SDK 恢复流不会重发旧事件。
         awaiting = agent.state.get_awaiting_tool_calls(agent.name)
         if not awaiting:

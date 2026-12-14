@@ -4,22 +4,23 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing, nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
-
-from agentscope.event import EventType, ReplyEndEvent, ExternalExecutionResultEvent
-from agentscope.message import UserMsg, ToolResultBlock, TextBlock, ToolResultState
+from agentscope.app.message_bus import MessageBus as AgentMessageBus
+from agentscope.event import (
+    CustomEvent, EventType, ExternalExecutionResultEvent, ReplyEndEvent,
+    TextBlockDeltaEvent, TextBlockEndEvent, TextBlockStartEvent,
+)
+from agentscope.message import Msg, UserMsg, ToolResultBlock, TextBlock, ToolResultState
 from agentscope.tool import AskUserMetadata, AskUserAnswer
-
-from src.opsagent.agent.operation.agent import ApprovalRequest, agent_loop, load_agent, ExternalRequest
+from src.opsagent.agent.operation.agent import (
+    ApprovalRequest, ExternalRequest, agent_loop, load_agent, load_delegate_agent,
+)
+from src.opsagent.bus.message_bus import MessageBus
 from src.opsagent.repositories import session_repository
 from src.opsagent.runtime.steering import release_steering_queue, get_steering_queue, find_steering_queue
 from src.opsagent.schemas.session import ApprovalRecord, SessionRun, ExternalRecord, ExternalAnswer
 from src.opsagent.session import session_service
 from src.opsagent.session.runtime_store import SessionStore
-from src.opsagent.tools.background_tools import (
-    BACKGROUND_PENDING_KEY,
-    BackgroundTools,
-    background_result_event,
-)
+from src.opsagent.tools.delegate_agent_tools import DELEGATE_DELIVERED_KEY, DelegateTaskTool, DelegateInboxMiddleware
 from src.opsagent.tools.redaction import redact, redact_tool_input
 
 logger = logging.getLogger(__name__)
@@ -30,15 +31,21 @@ HEARTBEAT_SECONDS = 15
 
 
 async def finish_turn(
-    store: SessionStore, run: SessionRun, state: dict | None = None, error: str | None = None,
+    store: SessionStore,
+    run: SessionRun,
+    state: dict | None = None,
+    error: str | None = None,
+    *,
+    child_result: str | None = None,
 ) -> None:
+
     key = run.trigger.key
     turn_id = run.turn.id
     steering = find_steering_queue(key, turn_id)
     lock = steering.lifecycle_lock if steering is not None else nullcontext()
 
     async with lock:
-        completed_at = await store.finish(run, state, error)
+        completed_at = await store.finish(run, state, error, child_result=child_result)
         if completed_at is not None:
             await release_steering_queue(key, turn_id)
 
@@ -123,7 +130,8 @@ async def run_session(
     store: SessionStore,
     run: SessionRun,
     *,
-    background_tools: BackgroundTools | None = None,
+    inbox_bus: AgentMessageBus | None = None,
+    bus: MessageBus | None = None,
 ) -> None:
     """驱动一个已认领的触发器，直到下一个可持久化的阻塞点。
 
@@ -135,7 +143,7 @@ async def run_session(
     参数:
         store: 运行时存储，负责读状态、写事件、挂起与归档
         run: 本次认领到的轮次（其触发器已置为 running）
-        background_tools: 可选的 SDK 后台任务工具，供子 agent 委派使用
+        inbox_bus: 可选的 SDK 消息总线，用于向 Agent 注入 inbox 消息
     """
     trigger = run.trigger
     # 特殊分支：审批超时恢复。
@@ -144,63 +152,73 @@ async def run_session(
     approval_expired = trigger.kind == "resume" and trigger.confirmed is None
     external_expired = trigger.kind == "external" and run.external is not None and run.external.answers is None
     if approval_expired or external_expired:
-        # 从挂起快照中取出尚未完成的后台任务，这些任务可能仍在 SDK 侧运行
-        pending = (run.agent_state or {}).get("middle_context", {}).get(
-            BACKGROUND_PENDING_KEY, {},
-        )
-        # 逐个取消后台任务，并补写 cancelled 结果事件，保证事件流前后完整
-        for call_id, item in pending.items():
-            if background_tools is not None:
-                background_tools.manager.cancel_task(item["task_id"])
-            event = background_result_event(call_id, item, "cancelled")
-            await store.append_event(run, event.type, event.model_dump(mode="json"))
         # 直接以错误终态结束本轮，不恢复 Agent
         error = "等待用户回答已超时，本轮诊断已结束。" if external_expired else "工具审批已超时，本轮诊断已结束。"
         await finish_turn(store, run, error=error)
         return
 
     try:
-        steering = get_steering_queue(trigger.key, run.turn.id)
+        is_delegate = run.delegate_parent is not None
+        resume = trigger.kind != "message"
+        state = run.agent_state if resume else None
         # ===== 第一步：按触发类型准备 Agent 与本次输入 =====
         if trigger.kind == "message":
-            # 新问题：先确保会话记录存在，并从持久化状态载入历史上下文
-            await session_repository.upsert_session(
-                trigger.key, session_service.session_title(run.turn.question),
-                run.turn.created_at, run.turn.created_at,
-            )
-            # 加载上下文
-            state = await session_service.load_session_state(*trigger.key, redis=store.redis)
-            agent = await load_agent(*trigger.key, state,steering=steering,background_tools=background_tools)
+            # 子 run 从独立的初始状态启动。普通会话保留已有的对话历史。
+            if not is_delegate:
+                await session_repository.upsert_session(
+                    trigger.key, session_service.session_title(run.turn.question),
+                    run.turn.created_at, run.turn.created_at,
+                )
+                state = await session_service.load_session_state(*trigger.key, redis=store.redis)
             input_event = UserMsg(name="user", content=run.turn.question)
         elif trigger.kind == "external":
             external = run.external
-            if external is None or run.agent_state is None:
+            if external is None or state is None:
                 raise ValueError("诊断缺少外部恢复快照")
-            agent = await load_agent(
-                *trigger.key, run.agent_state, steering=steering, resume=True, background_tools=background_tools,
-            )
             input_event = _external_result(external)
+        elif trigger.kind == "tasks":
+            if is_delegate or state is None:
+                raise ValueError("父任务恢复缺少有效快照")
+            input_event = None
         else:
             # 审批恢复：必须带上 park() 时保存的快照与审批记录，否则无法续跑
             approval = run.approval
-            if approval is None or run.agent_state is None:
+            if approval is None or state is None:
                 raise ValueError("诊断缺少审批恢复快照")
-            # resume=True 表示按"恢复模式"重建 Agent，保留挂起前的上下文
-            agent = await load_agent(
-                *trigger.key, run.agent_state,steering=steering, resume=True, background_tools=background_tools,
-            )
             # 把用户决策包装成审批结果，作为恢复后 Agent 的输入事件  UserConfirmResultEvent
             input_event = ApprovalRequest(approval.reply_id, approval.calls, approval.ai_decisions).resolve(
                 trigger.confirmed,
             )
 
+        if is_delegate:
+            if run.agent_name is None:
+                raise ValueError("子任务缺少 Agent 名称")
+            agent = await load_delegate_agent(*trigger.key, state, agent_name=run.agent_name, resume=resume)
+        else:
+            steering = get_steering_queue(trigger.key, run.turn.id)
+            delegate_tool = DelegateTaskTool(bus, run) if bus is not None else None
+            agent = await load_agent(
+                *trigger.key, state, steering=steering, resume=resume,
+                inbox_bus=inbox_bus, delegate_tool=delegate_tool,
+                delegate_inbox=DelegateInboxMiddleware(store, run),
+            )
+
         # ===== 第二步：运行 Agent，逐条消费并落库事件 =====
         end_event: ReplyEndEvent | None = None
+        # Msg 是当前这段 SDK 回复的完整消息。父 turn 可能挂起并恢复多次，
+        # 所以拿到 Msg 之后还要判断它能否作为这一整轮的最终答复。
+        final_message: Msg | None = None
         approval_request: ApprovalRequest | None = None
         external_request: ExternalRequest | None = None
+        # 恢复时可从 run 读到已有委派。首次执行如果在途中提交子任务，
+        # 会在下方收到委派回执时切换为只发布最终正文。
+        publish_final_only = not is_delegate and bool(run.delegate_tasks)
         # aclosing 保证中途 break 或异常时正确关闭异步生成器，避免资源泄漏
-        async with aclosing(agent_loop(agent, input_event)) as events:
+        async with aclosing(agent_loop(agent, input_event, yield_final_msg=True)) as events:
             async for event in events:
+                if isinstance(event, Msg):
+                    final_message = event
+                    continue
                 # 遇到工具审批请求：先把 Agent 状态挂起等人工确认，本轮不再消费后续事件
                 if isinstance(event, ApprovalRequest):
                     approval_request = event
@@ -208,18 +226,33 @@ async def run_session(
                 if isinstance(event,ExternalRequest):
                     external_request = event
                     break
+                if is_delegate and isinstance(event, CustomEvent) and event.name in {"steering_open", "steering_closed"}:
+                    continue
                 # 这两类事件不对外推送：增量工具调用与用户确认结果由前端/审批流自行处理
                 if event.type in (EventType.TOOL_CALL_DELTA, EventType.USER_CONFIRM_RESULT):
                     continue
-                # 记录结束事件，用于最终判断本轮是否正常完成
+                # SDK 正常结束时会先给出 ReplyEndEvent，再交出完整 Msg。
+                # 先记下结束事件并继续读流，等父 turn 的收尾检查完成再发给前端。
                 if isinstance(event, ReplyEndEvent):
                     end_event = event
+                    if not is_delegate and (publish_final_only or event.finished_reason == "completed"):
+                        continue
+                # 委派期间的正文增量可能属于随后会被继续推理替换的答复。
+                # 只过滤模型正文事件，工具进度、审批和提问仍走原有的实时流程。
+                if publish_final_only and event.type in (
+                    EventType.TEXT_BLOCK_START, EventType.TEXT_BLOCK_DELTA, EventType.TEXT_BLOCK_END,
+                ):
+                    continue
                 data = event.model_dump(mode="json")
                 # 落库前脱敏：工具输出增量、结果元数据、提示块可能包含敏感信息
                 if event.type == EventType.TOOL_RESULT_TEXT_DELTA:
                     data["delta"] = redact(data["delta"])
                 elif event.type == EventType.TOOL_RESULT_END:
-                    data["metadata"] = redact(data.get("metadata", {}))
+                    metadata = data.get("metadata", {})
+                    # 委派回执出现时，子 run 已经落库，父 run 的任务表也已登记这项任务。
+                    if not is_delegate and metadata.get("delegate_task_id"):
+                        publish_final_only = True
+                    data["metadata"] = redact(metadata)
                 elif event.type == EventType.HINT_BLOCK:
                     data["hint"] = redact(data["hint"])
                 # 写入事件流并分配自增游标，供 SSE 实时推送与断线回放
@@ -241,6 +274,36 @@ async def run_session(
                 if end_event is not None and end_event.finished_reason == "exceed_max_iters"
                 else "诊断未完成，已保留收到的内容。"
             )
+        child_result = None
+        if error is None and is_delegate:
+            # 子 Agent 的完整正文交给 finish_turn()，由结算事务写入父任务记录。
+            if final_message is not None:
+                child_result = redact(final_message.get_text_content())
+        elif error is None and end_event is not None:
+            delivered = set(agent.state.middle_context.get(DELEGATE_DELIVERED_KEY, []))
+            # 事务读取父任务表的最新状态。任务未结算就挂起，结果已到但模型尚未读到就重入队。
+            # 两种情况都保存快照并退出本次执行，这一段候选正文不会写入 SSE。
+            if await store.park_for_tasks(run, agent.state.model_dump(mode="json"), delivered):
+                return
+            agent.state.middle_context.pop(DELEGATE_DELIVERED_KEY, None)
+            if publish_final_only and final_message is not None:
+                text = final_message.get_text_content()
+                if text:
+                    # 父模型已处理结果，当前 Msg 可以作为正式答复发布。
+                    # 三个事件共用同一个 block_id，前端把完整正文拼成一个文本块。
+                    reply_id = end_event.reply_id
+                    block_id = str(uuid4())
+                    for event in (
+                        TextBlockStartEvent(reply_id=reply_id, block_id=block_id),
+                        TextBlockDeltaEvent(reply_id=reply_id, block_id=block_id, delta=text),
+                        TextBlockEndEvent(reply_id=reply_id, block_id=block_id),
+                    ):
+                        await store.append_event(run, event.type, event.model_dump(mode="json"))
+
+        # 先写正式正文，再写此前暂存的 REPLY_END。最后由 finish_turn() 归档并写 done。
+        if not is_delegate and end_event is not None and (publish_final_only or error is None):
+            await store.append_event(run, end_event.type, end_event.model_dump(mode="json"))
+
         # 只有正常完成才保存 Agent 状态供下一轮续跑；
         # 排除 permission_context，避免一次性工具授权跨轮次残留
         state = agent.state.model_dump(mode="json", exclude={"permission_context"}) if error is None else None
@@ -251,7 +314,7 @@ async def run_session(
         return
 
     # 正常路径收尾：归档本轮事件、写终态事件并释放会话占位
-    await finish_turn(store, run, state, error)
+    await finish_turn(store, run, state, error, child_result=child_result)
 
 
 def _sse(event: str, data: dict) -> str:

@@ -1,7 +1,7 @@
 import asyncio
 
 from src.opsagent.schemas.chat import ChatAccepted, ChatRequest, MessageInput
-from src.opsagent.schemas.session import EnqueueReceipt, SessionKey
+from src.opsagent.schemas.session import EnqueueReceipt, SessionKey, SessionRun
 from src.opsagent.session.runtime_store import SessionStore
 
 
@@ -39,6 +39,26 @@ class MessageBus:
         )
         self.wake()
         return receipt
+
+    # 放在 MessageBus 类里，SessionRun 从 schemas.session 导入
+    async def submit_delegate(
+            self,
+            parent_run: SessionRun,
+            *,
+            reply_id: str,
+            call_id: str,
+            agent_name: str,
+            task: str,
+    ) -> str:
+        task_id = await self.store.enqueue_delegate(
+            parent_run,
+            reply_id=reply_id,
+            call_id=call_id,
+            agent_name=agent_name,
+            task=task,
+        )
+        self.wake()
+        return task_id
 
     def wake(self) -> None:
         """唤醒等待中的消费者：置位事件，让 wait 立即返回"""
