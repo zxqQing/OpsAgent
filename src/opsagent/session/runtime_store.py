@@ -3,7 +3,7 @@
 import json
 from datetime import datetime, timezone
 from typing import Literal, TypeGuard, overload
-from uuid import uuid4
+from uuid import uuid4, NAMESPACE_URL, uuid5
 
 from agentscope.tool import AskUserParams
 from redis.asyncio import Redis
@@ -11,10 +11,11 @@ from redis.asyncio import Redis
 from src.opsagent.schemas.chat import ApprovalInput, ChatConflict, ExternalInput
 from src.opsagent.schemas.session import (
     ApprovalRecord, ChatEvent, ChatTurn, EnqueueReceipt, ExternalAnswer, ExternalCallAnswer,
-    ExternalRecord, ScheduledInspection, SessionKey, SessionRun, Trigger,
+    ExternalRecord, ScheduledInspection, SessionKey, SessionRun, Trigger, DelegateParent, DelegateTaskRecord,
 )
 
 HISTORY_PREFIX = "opsagent:session:"
+DELEGATE_SESSION_PREFIX = "__delegate__:"
 RETENTION_SECONDS = 7 * 24 * 3600
 REPLAY_MAX_EVENTS = 4096
 _DUE = "opsagent:runtime:due"
@@ -204,32 +205,53 @@ class SessionStore:
         return await self.redis.transaction(accept, *watched_keys, value_from_callable=True)
 
     async def enqueue_resume(self, key: SessionKey, input: ApprovalInput | ExternalInput) -> int:
-        """提交人工审批结果，校验通过后把该轮改回待调度以继续执行。
+        """提交审批或答复，把实际等待的 run 改回待调度。
 
-        参数:
-            key: (project_id, session_id) 组合键
-            decision: 前端传来的审批结论，含 approval_id 与 confirmed
-        返回:
-            本轮事件最新游标，前端可从该位置继续回放（会收到 USER_CONFIRM_RESULT 事件）
-        异常:
-            审批不存在、已处理、ID 不匹配或已过期时抛 ChatConflict（HTTP 409）。
+        子审批从父会话提交，返回确认事件写入前的父流游标。
         """
-        # 事务回调：WATCH run 与事件流，保证状态切换与确认事件写入原子完成
         async def accept(pipe):
-            run = _parse_run(await pipe.get(_run_key(key)))
-            now = datetime.now(timezone.utc)
+            approval_conflict = "该审批已处理或失效。"
+            external_conflict = "该提问已处理或失效。"
+            requested_run = _parse_run(await pipe.get(_run_key(key)))
+            if requested_run is None:
+                raise ChatConflict(approval_conflict if isinstance(input, ApprovalInput) else external_conflict)
+
+            run = requested_run
+            target_key = key
+            task_id = None
+
+            # key 始终指向前端提交的会话。target_key 决定哪个 run 恢复。
+            if isinstance(input, ApprovalInput):
+                task_id = requested_run.approval_routes.get(input.approval_id)
+                # task_id 不为 None 改审批是子agent产生的
+                if task_id is not None:
+                    task = requested_run.delegate_tasks.get(task_id)
+                    if task is None or task.status != "queued":
+                        raise ChatConflict(approval_conflict)
+                    # key[0] 是父会话的 project_id，父子 run 属于同一个项目。
+                    target_key = (key[0], task.session_id)
+                    # 与子审批超时认领、重复提交互斥。
+                    await pipe.watch(_run_key(target_key))
+                    # 拿到子agent的sessionRun
+                    child = _parse_run(await pipe.get(_run_key(target_key)))
+                    if child is None:
+                        raise ChatConflict(approval_conflict)
+                    link = child.delegate_parent
+                    if link is None or (link.session_id, link.turn_id, link.task_id) != (
+                        key[1], requested_run.turn.id, task_id,
+                    ):
+                        raise ChatConflict(approval_conflict)
+                    run = child
+
             after = await _cursor(pipe, key)
-            if isinstance(input,ApprovalInput):
+            now = datetime.now(timezone.utc)
+            if isinstance(input, ApprovalInput):
                 # 取出当前待审批记录：只有处于 waiting_approval 阶段的 run 才有 approval
-                approval = run.approval if run is not None and run.phase == "waiting_approval" else None
-                # 三重校验，任一不满足都拒绝，避免重复提交/过期审批被放行：
-                #   1) approval 为 None：轮次不存在、已结束，或阶段不对（已被处理）
-                #   2) approval.id 不匹配：前端弹窗对应的审批已不是当前轮的审批
-                #   3) 已到过期时间：审批超时，应走 claim 的超时恢复分支而非人工提交
+                approval = run.approval if run.phase == "waiting_approval" else None
                 if approval is None or approval.id != input.approval_id or now >= approval.expires_at:
-                    raise ChatConflict("该审批已处理或失效。")
+                    raise ChatConflict(approval_conflict)
                 # 替换为 resume 触发器并带上用户结论，让调度器恢复时按"同意/拒绝"继续
-                run.trigger = self._trigger(key, run.turn.id, "resume", input.confirmed)
+                run.trigger = self._trigger(target_key, run.turn.id, "resume", input.confirmed)
                 # 切回 queued，等待调度器认领后重新进入 running
                 run.phase = "queued"
                 # 构造 USER_CONFIRM_RESULT 事件：本次决策对所有待人工确认的工具调用统一生效
@@ -241,11 +263,14 @@ class SessionStore:
                         for call in approval.human_calls
                     ],
                 })
+                if task_id is not None:
+                    del requested_run.approval_routes[approval.id]
+                    event.data.update(task_id=task_id, agent_name=run.agent_name)
             else:
                 # 外部请求：阶段、ID、过期、重复提交四重校验
-                external = run.external if run is not None and run.phase == "waiting_external" else None
+                external = run.external if run.phase == "waiting_external" else None
                 if external is None or external.id != input.external_id or now >= external.expires_at:
-                    raise ChatConflict("该提问已处理或失效。")
+                    raise ChatConflict(external_conflict)
                 if external.answers is not None:
                     raise ChatConflict("该提问已提交。")
                 answers = _external_answers(external, input)
@@ -263,20 +288,74 @@ class SessionStore:
             pipe.multi()
             # 先写确认事件，前端会据此关闭审批弹窗并展示结果
             _write_event(pipe, key, event)
-            # 再回写 run（含新触发器与 queued 阶段）
-            pipe.set(_run_key(key), run.model_dump_json())
+            pipe.set(_run_key(target_key), run.model_dump_json())
+            if task_id is not None:
+                pipe.set(_run_key(key), requested_run.model_dump_json())
             # 以当前时间重新写入 due 集合，覆盖之前按过期时间设的 score，
             # 让调度器立即把它当作可执行任务认领
-            pipe.zadd(_DUE, {_member(key): now.timestamp()})
+            pipe.zadd(_DUE, {_member(target_key): now.timestamp()})
             # 返回最新游标，提交接口会把它作为 after 返回给前端
             return after
 
         # WATCH run 键与事件流：任一被并发改动都会触发 WatchError 并重试整个回调
         return await self.redis.transaction(accept, _run_key(key), _stream_key(key), value_from_callable=True)
 
+    # 放进 SessionStore
+    async def enqueue_delegate(
+            self,
+            parent_run: SessionRun,
+            *,
+            reply_id: str,
+            call_id: str,
+            agent_name: str,
+            task: str,
+    ) -> str:
+        parent_key = parent_run.trigger.key
+        identity = json.dumps(
+            ["opsagent", *parent_key, parent_run.turn.id, reply_id, call_id],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        task_id = str(uuid5(NAMESPACE_URL, identity))
+        child_key = (parent_key[0], f"{DELEGATE_SESSION_PREFIX}{task_id}")
+
+        async def enqueue(pipe):
+            parent = _parse_run(await pipe.get(_run_key(parent_key)))
+            if not _matches(parent, parent_run) or parent.delegate_parent is not None:
+                raise ChatConflict("当前轮次无法派发子任务。")
+
+            if task_id in parent.delegate_tasks:
+                return task_id
+
+            now = datetime.now(timezone.utc)
+            turn = ChatTurn(id=str(uuid4()), question=task, created_at=now)
+            child = SessionRun(
+                trigger=self._trigger(child_key, turn.id, "message"),
+                turn=turn,
+                after=0,
+                agent_name=agent_name,
+                delegate_parent=DelegateParent(
+                    session_id=parent_key[1],
+                    turn_id=parent.turn.id,
+                    task_id=task_id,
+                ),
+            )
+            parent.delegate_tasks[task_id] = DelegateTaskRecord(session_id=child_key[1])
+
+            pipe.multi()
+            pipe.set(_run_key(parent_key), parent.model_dump_json())
+            pipe.set(_run_key(child_key), child.model_dump_json())
+            pipe.zadd(_DUE, {_member(child_key): now.timestamp()})
+            return task_id
+
+        return await self.redis.transaction(
+            enqueue, _run_key(parent_key), value_from_callable=True,
+        )
+
     @staticmethod
     def _trigger(
-        key: SessionKey, turn_id: str, kind: Literal["message", "resume","external"], confirmed: bool | None = None,external_id: str | None = None
+        key: SessionKey, turn_id: str, kind: Literal["message", "resume", "external", "tasks"],
+        confirmed: bool | None = None, external_id: str | None = None,
     ) -> Trigger:
         """构造触发器；kind 区分普通消息触发与审批恢复触发"""
         return Trigger(
@@ -314,7 +393,7 @@ class SessionStore:
 
             # 情况一：轮次已被删除（上一轮已正常结束）或已被其他调度者认领为 running。
             # 这类 due 记录是扫描与状态更新之间残留的脏数据，顺手清理后放弃认领
-            if run is None or run.phase == "running":
+            if run is None or run.phase in {"running", "waiting_tasks"}:
                 # 进入事务模式后从 due 集合移除残留成员
                 pipe.multi()
                 pipe.zrem(_DUE, _member(key))
@@ -376,61 +455,80 @@ class SessionStore:
             record: ApprovalRecord | ExternalRecord,
             data: dict,
     ) -> None:
-        """把本轮挂起为人工介入等待（工具审批或外部执行），保存 Agent 快照并发出对应事件。
-
-        挂起后本轮让出执行权：
-          - 审批记录：等 enqueue_resume（人工决策）或 claim（审批超时）
-          - 外部记录：等 enqueue_resume（用户回答）或 claim（提问超时）
-
-        参数:
-            run: 当前正在执行的轮次（用于执行权校验）
-            state: agent.state 的完整快照，恢复时据此重建 Agent
-            record: 待人工处理记录，按具体类型决定挂起阶段与事件
-            data: 推送给前端的事件载荷
-        """
+        """保存当前 run 的挂起状态，并发布审批或提问事件。"""
         key = run.trigger.key
 
-        # 按记录类型确定阶段、要写入的 run 字段与对外事件名
-        if isinstance(record, ApprovalRecord):
-            phase: Literal["waiting_approval", "waiting_external"] = "waiting_approval"
-            event_name = "REQUIRE_USER_CONFIRM"
-        else:
-            phase = "waiting_external"
-            event_name = "REQUIRE_EXTERNAL_EXECUTION"
+        # key 管理当前 run 的状态。子审批使用父 session 的 event_key 发卡片。
+        link = run.delegate_parent if isinstance(record, ApprovalRecord) else None
+        event_key = (key[0], link.session_id) if link is not None else key
 
-        # 事务回调：WATCH run 与事件流，保证状态变更与事件写入原子完成
+        # 并发挂起时，WATCH 父 run 防止覆盖其他子审批路由，
+        # WATCH 目标事件流保证多条事件使用不同游标。
+        watched_keys = [_run_key(key), _stream_key(event_key)]
+        if link is not None:
+            watched_keys.append(_run_key(event_key))
+
         async def pause(pipe):
             current = _parse_run(await pipe.get(_run_key(key)))
-            # 执行权校验：必须由持有当前 trigger.id 且 phase 仍为 running 的任务挂起，
-            # 防止过期/重复的写入把状态改乱
             if not _matches(current, run):
                 raise RuntimeError("诊断轮次已失去执行权")
-            # 计算待写入事件的游标序号，保证事件流序号连续递增
-            seq = await _cursor(pipe, key) + 1
-            # 切换到对应的等待阶段并保存快照与待处理记录
-            current.phase = phase
+
+            parent = None
+            event_data = data
+            if link is not None:
+                parent = _parse_run(await pipe.get(_run_key(event_key)))
+
+                # 校验父 turn，避免旧子任务的审批卡片进入父会话的下一轮。
+                if parent is None or parent.turn.id != link.turn_id:
+                    raise RuntimeError("子审批所属的父轮次已结束或失效")
+
+                task = parent.delegate_tasks.get(link.task_id)
+                if task is None or task.session_id != key[1]:
+                    raise RuntimeError("子审批与父任务记录不匹配")
+
+                # 前端向父会话提交 approval_id，后端通过 task_id 找到子 session。
+                parent.approval_routes[record.id] = link.task_id
+                event_data = {
+                    **data,
+                    "task_id": link.task_id,
+                    "agent_name": current.agent_name,
+                    "expires_at": record.expires_at.isoformat(),
+                }
+
+            # 从目标事件流取游标。子审批使用父流游标，支持 SSE 断线回放。
+            seq = await _cursor(pipe, event_key) + 1
+
+            # 审批记录和恢复快照保存在实际等待审批或回答的 run 上。
             current.agent_state = state
             if isinstance(record, ApprovalRecord):
+                current.phase = "waiting_approval"
                 current.approval = record
+                event_name = "REQUIRE_USER_CONFIRM"
             else:
+                current.phase = "waiting_external"
                 current.external = record
-            # 进入事务模式，以下写操作在 EXEC 时原子提交
+                event_name = "REQUIRE_EXTERNAL_EXECUTION"
+
+            # 快照、路由和卡片一起提交，前端收到卡片时路由已经可用。
             pipe.multi()
-            # 回写 run 状态（包含快照与待处理记录，供后续恢复使用）
             pipe.set(_run_key(key), current.model_dump_json())
-            # 审批写 REQUIRE_USER_CONFIRM，外部执行写 REQUIRE_EXTERNAL_EXECUTION
-            _write_event(pipe, key, ChatEvent(id=str(seq), name=event_name, data=data))
-            # 从 running 集合移除：调度器不再把它当成在跑任务，避免中断恢复误杀
+            if parent is not None:
+                pipe.set(_run_key(event_key), parent.model_dump_json())
+            _write_event(pipe, event_key, ChatEvent(
+                id=str(seq),
+                name=event_name,
+                data=event_data,
+            ))
+
+            # 释放当前 run 的执行权，并用审批或提问的过期时间安排超时处理。
             pipe.srem(_RUNNING, _member(key))
-            # 以记录的过期时间作为 score 放入 due 集合：
-            #   - 用户按时提交 → enqueue_resume 重新入队（score 更新为当前时间）
-            #   - 超时未操作 → 调度器扫描 due 时由 claim 走对应的超时分支
             pipe.zadd(_DUE, {_member(key): record.expires_at.timestamp()})
 
-        # WATCH run 键与事件流：任一被改动都会触发 WatchError 并重试整个回调
-        await self.redis.transaction(pause, _run_key(key), _stream_key(key))
+        await self.redis.transaction(pause, *watched_keys)
 
-    async def finish(self, run: SessionRun, state: dict | None, error: str | None) -> datetime | None:
+    async def finish(
+        self, run: SessionRun, state: dict | None, error: str | None, *, child_result: str | None = None,
+    ) -> datetime | None:
         """结束本轮诊断：汇总本轮事件、写入终态、归档历史并清理所有运行状态。
 
         这是每轮对话的统一结算入口（正常结束、异常兜底、审批超时都走这里），幂等：
@@ -440,11 +538,17 @@ class SessionStore:
             run: 本轮运行记录（用于执行权校验与归档轮次元数据）
             state: 正常完成时的 Agent 状态快照；为 None 表示异常结束，保留原历史状态不更新
             error: 错误信息；有值时终态事件记为 chat_error，否则记为 done
+            child_result: 子 Agent 成功完成时交给父任务的最终文本
         返回:
             完成时间戳；若本轮已被结束则返回 None
         """
         key = run.trigger.key
         history = history_key(key)
+        link = run.delegate_parent
+        parent_key = (key[0], link.session_id) if link is not None else None
+        watched_keys = [_run_key(key), _stream_key(key), history]
+        if parent_key is not None:
+            watched_keys.append(_run_key(parent_key))
 
         # 事务回调：WATCH run 键、事件流、history 键，保证归档与清理原子完成
         async def archive(pipe):
@@ -474,8 +578,36 @@ class SessionStore:
                 "chat_turns": [*stored.get("chat_turns", []), turn.model_dump(mode="json")],
                 "chat_updated_at": completed_at.isoformat(),
             }
+
+            parent_to_write = None
+            resume_parent = False
+            if link is not None and parent_key is not None:
+                parent = _parse_run(await pipe.get(_run_key(parent_key)))
+                if parent is not None and parent.turn.id == link.turn_id:
+                    task = parent.delegate_tasks.get(link.task_id)
+                    if task is not None and task.session_id == key[1] and task.status == "queued":
+                        task.status = "failed" if error else "completed"
+                        task.result = None if error else child_result
+                        task.error = error
+                        parent.approval_routes = {
+                            approval_id: task_id for approval_id, task_id in parent.approval_routes.items()
+                            if task_id != link.task_id
+                        }
+                        resume_parent = parent.phase == "waiting_tasks" and all(
+                            item.status != "queued" for item in parent.delegate_tasks.values()
+                        )
+                        if resume_parent:
+                            parent.phase = "queued"
+                            parent.trigger = self._trigger(parent_key, parent.turn.id, "tasks")
+                        parent_to_write = parent
+
             # 进入事务模式，以下写操作在 EXEC 时原子提交
             pipe.multi()
+            # 子 run 归档和父任务结算一起提交，父恢复时可以立即读到结果。
+            if parent_key is not None and parent_to_write is not None:
+                pipe.set(_run_key(parent_key), parent_to_write.model_dump_json())
+                if resume_parent:
+                    pipe.zadd(_DUE, {_member(parent_key): completed_at.timestamp()})
             # 1. 归档完整历史（含 Agent 状态 + 所有轮次），保留 7 天
             pipe.set(history, json.dumps(archive_state, ensure_ascii=False), ex=RETENTION_SECONDS)
             # 2. 终态事件也写一份到事件流，供实时 SSE 推送与断线回放
@@ -494,10 +626,7 @@ class SessionStore:
             pipe.zrem(_DUE, _member(key))
             return completed_at
 
-        # WATCH run 键、事件流、history 键：任一被并发改动都会触发 WatchError 并重试
-        return await self.redis.transaction(
-            archive, _run_key(key), _stream_key(key), history, value_from_callable=True,
-        )
+        return await self.redis.transaction(archive, *watched_keys, value_from_callable=True)
 
     @staticmethod
     async def _turn_events(redis: Redis, run: SessionRun) -> list[ChatEvent]:
@@ -526,3 +655,44 @@ class SessionStore:
     async def cursor(self, key: SessionKey) -> int:
         """返回事件流当前最新游标，无事件时为 0"""
         return await _cursor(self.redis, key)
+
+    async def park_for_tasks(
+            self,
+            run: SessionRun,
+            state: dict,
+            delivered_task_ids: set[str],
+    ) -> bool:
+        """返回 True 表示已保存快照，本次执行应让出。"""
+        key = run.trigger.key
+
+        async def park_or_requeue(pipe):
+            current = _parse_run(await pipe.get(_run_key(key)))
+            if not _matches(current, run):
+                raise RuntimeError("诊断轮次已失去执行权")
+
+            pending = any(task.status == "queued" for task in current.delegate_tasks.values())
+            unread = any(task_id not in delivered_task_ids for task_id in current.delegate_tasks)
+            if not pending and not unread:
+                return False
+
+            current.agent_state = state
+            current.approval = None
+            current.external = None
+
+            if pending:
+                current.phase = "waiting_tasks"
+            else:
+                # 子任务都结束了，但当前模型还没收到全部结果，立即安排续跑。
+                current.phase = "queued"
+                current.trigger = self._trigger(key, current.turn.id, "tasks")
+
+            pipe.multi()
+            pipe.set(_run_key(key), current.model_dump_json())
+            pipe.srem(_RUNNING, _member(key))
+            if not pending:
+                pipe.zadd(_DUE, {_member(key): datetime.now(timezone.utc).timestamp()})
+            return True
+
+        return await self.redis.transaction(
+            park_or_requeue, _run_key(key), value_from_callable=True,
+        )

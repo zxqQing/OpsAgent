@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from agentscope.message import ToolCallBlock
 from pydantic import BaseModel, Field
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from src.opsagent.database.base import Base
 
 SessionKey = tuple[str, str]
+DelegateAgentName = Annotated[str, Field(min_length=1, max_length=64)]
 
 
 class SessionRecord(Base):
@@ -97,7 +98,7 @@ class Trigger(BaseModel):
     # 触发器唯一标识，每次入队重新生成，用于执行权校验
     id: str
     # 触发类型：message 为普通用户消息，resume 为审批结果恢复
-    kind: Literal["message", "resume", "external"]
+    kind: Literal["message", "resume", "external","tasks"]
     # 所属项目与会话，组合成运行时存储的隔离键
     project_id: str
     session_id: str
@@ -124,6 +125,17 @@ class EnqueueReceipt(BaseModel):
     turn_id: str
     after: int
 
+class DelegateParent(BaseModel):
+    session_id: str
+    turn_id: str
+    task_id: str
+
+
+class DelegateTaskRecord(BaseModel):
+    session_id: str
+    status: Literal["queued", "completed", "failed"] = "queued"
+    result: str | None = None
+    error: str | None = None
 
 class SessionRun(BaseModel):
     """一次轮次的 Redis 运行记录。历史与公开事件单独保存。"""
@@ -137,10 +149,27 @@ class SessionRun(BaseModel):
     # 定时巡检的触发 ID 和任务描述快照随轮次持久化。
     scheduled: ScheduledInspection | None = None
     # 运行阶段：queued 待调度 / running 执行中 / waiting_approval 等待人工审批
-    phase: Literal["queued", "running", "waiting_approval","waiting_external"] = "queued"
+    phase: Literal["queued", "running", "waiting_approval","waiting_external","waiting_tasks"] = "queued"
     # 挂起审批时保存的 Agent 快照，用于恢复后续跑
     agent_state: dict[str, Any] | None = None
     # 当前待人工确认的审批记录，无审批时为 None
     approval: ApprovalRecord | None = None
     # 询问用户
     external: ExternalRecord | None = None
+
+    # 子 Agent 的运行名称，也用于显示子审批卡片。
+    agent_name: DelegateAgentName | None = None
+    delegate_parent: DelegateParent | None = None   # 子 run 指回父 session、父 turn 和自己的 task_id，用来确认子任务归属
+    # 父 run task_id → 子 session 和任务状态，用来定位子 run、判断任务是否结算
+    # 普通后台工具和子 Agent 建议存同一张任务表
+    # class TurnTaskRecord(BaseModel):
+    #     kind: Literal["delegate", "background_tool"]
+    #     status: Literal["queued", "completed", "failed"] = "queued"
+    #     session_id: str | None = None  # 子 Agent 任务填写子 session
+    #     result: str | None = None
+    #     error: str | None = None
+    #
+    # tasks: dict[str, TurnTaskRecord] = Field(default_factory=dict)
+    delegate_tasks: dict[str, DelegateTaskRecord] = Field(default_factory=dict)
+    # 父 run approval_id → task_id，用来把某次审批决定交给正确的子 run
+    approval_routes: dict[str, str] = Field(default_factory=dict)

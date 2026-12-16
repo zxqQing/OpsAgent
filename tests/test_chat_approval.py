@@ -9,14 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from agentscope.agent import Agent
-from agentscope.app._manager import BackgroundTaskManager
-from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
-from agentscope.app.middleware import InboxMiddleware
-from agentscope.event import ReplyEndEvent, ToolResultEndEvent
-from agentscope.message import HintBlock, TextBlock, ToolCallBlock
+from agentscope.message import TextBlock, ToolCallBlock
 from agentscope.middleware import SteeringMiddleware
 from agentscope.model import ChatResponse
-from agentscope.state import AgentState
 from agentscope.tool import AskUser, FunctionTool, Toolkit
 from fastapi import FastAPI
 import httpx
@@ -33,11 +28,6 @@ from src.opsagent.schemas.chat import ChatConflict, ChatRequest
 from src.opsagent.schemas.session import ChatTurn, SessionRun, SessionSummary, Trigger
 from src.opsagent.session import session_service
 from src.opsagent.session.runtime_store import history_key
-from src.opsagent.tools.background_tools import (
-    BACKGROUND_PENDING_KEY,
-    BackgroundTools,
-    WaitForBackgroundToolsMiddleware,
-)
 
 
 SESSION = {"project_id": "project", "session_id": "session"}
@@ -152,14 +142,17 @@ def chat_harness(monkeypatch, redis_backend):
         executed.append("read-log" if service == "search" else "read-other-log")
         return "测试日志"
 
-    def build_agent(state, _profile, *, steering, background_tools=None):
+    def build_agent(state, _profile, *, steering, inbox_bus=None, delegate_tool=None, delegate_inbox=None):
+        middlewares = [SteeringMiddleware(steering)]
+        if delegate_inbox is not None:
+            middlewares.append(delegate_inbox)
         return Agent(
             name="Agent",
             system_prompt="Local diagnostic fixture.",
             state=state,
             model=FixtureModel(),
             toolkit=Toolkit(tools=[AskUser(), FunctionTool(read_log, name="ReadLog", description="Read a fixture log.")]),
-            middlewares=[SteeringMiddleware(steering)],
+            middlewares=middlewares,
         )
 
     monkeypatch.setattr(operation, "_build_agent", build_agent)
@@ -338,6 +331,179 @@ def test_two_approvals_use_distinct_decisions_on_one_stream(chat_client):
         assert executed == ["read-log"]
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.asyncio
+async def test_child_approval_received_and_submitted_on_parent_session(redis_backend, confirmed):
+    store = session_service.get_session_store()
+    parent_key = SESSION["project_id"], SESSION["session_id"]
+    await store.enqueue_message(parent_key, "排查子任务")
+    parent = await store.claim(parent_key)
+    task_id = await store.enqueue_delegate(
+        parent, reply_id="parent-reply", call_id="delegate-call", agent_name="Log-Check", task="检查日志",
+    )
+    parent_with_task = await store.get_run(parent_key)
+    child_key = parent_key[0], parent_with_task.delegate_tasks[task_id].session_id
+    child = await store.claim(child_key)
+
+    parent_call = ToolCallBlock(id="parent-call", name="ReadLog", input="{}")
+    child_call = ToolCallBlock(id="child-call", name="ReadLog", input="{}")
+    await chat_service.park_approval(
+        store, parent, {"reply_id": "parent-reply"}, operation.ApprovalRequest("parent-reply", [parent_call], [False]),
+    )
+    await chat_service.park_approval(
+        store, child, {"reply_id": "child-reply"}, operation.ApprovalRequest("child-reply", [child_call], [False]),
+    )
+    parked_parent = await store.get_run(parent_key)
+    parked_child = await store.get_run(child_key)
+    approval_id = parked_child.approval.id
+    events = await store.read_events(parent_key, 0, 100)
+    assert [event.name for event in events] == ["REQUIRE_USER_CONFIRM", "REQUIRE_USER_CONFIRM"]
+    assert events[-1].data["approval_id"] == approval_id
+    assert events[-1].data["task_id"] == task_id
+
+    app = FastAPI()
+    app.include_router(chat_api.router)
+    app.state.chat_bus = MessageBus(store)
+    body = {**SESSION, "input": {"type": "approval", "approval_id": approval_id, "confirmed": confirmed}}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(client.post("/chat/", json=body), client.post("/chat/", json=body))
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    accepted = next(response for response in responses if response.status_code == 202)
+    assert accepted.json() == {"after": int(events[-1].id)}
+
+    updated_parent = await store.get_run(parent_key)
+    assert updated_parent.phase == "waiting_approval"
+    assert updated_parent.trigger == parked_parent.trigger
+    assert updated_parent.approval == parked_parent.approval
+    assert approval_id not in updated_parent.approval_routes
+    assert updated_parent.delegate_tasks[task_id].status == "queued"
+
+    confirmation, = await store.read_events(parent_key, accepted.json()["after"], 100)
+    assert confirmation.name == "USER_CONFIRM_RESULT"
+    assert confirmation.data == {
+        "approval_id": approval_id,
+        "reply_id": "child-reply",
+        "confirm_results": [{"tool_call_id": "child-call", "confirmed": confirmed}],
+        "task_id": task_id,
+        "agent_name": "Log-Check",
+    }
+    assert await store.cursor(child_key) == 0
+    assert await store.due_sessions() == [child_key]
+    resumed = await store.claim(child_key)
+    assert resumed.trigger.kind == "resume"
+    assert resumed.trigger.confirmed is confirmed
+    assert resumed.agent_state == parked_child.agent_state
+
+
+@pytest.mark.parametrize("finish_timing", ["before_park", "after_park", "approval_timeout", "ask_before_final"])
+@pytest.mark.asyncio
+async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_backend, finish_timing):
+    store = session_service.get_session_store()
+    bus = MessageBus(store)
+    parent_key = SESSION["project_id"], SESSION["session_id"]
+    await store.enqueue_message(parent_key, "父任务")
+    parent = await store.claim(parent_key)
+    task_id = await bus.submit_delegate(
+        parent, reply_id="parent-reply", call_id="delegate-call", agent_name="Log-Check", task="子任务",
+    )
+    parent_with_task = await store.get_run(parent_key)
+    child_key = parent_key[0], parent_with_task.delegate_tasks[task_id].session_id
+    child = await store.claim(child_key)
+    parent_hints = []
+
+    class FixtureModel:
+        model = "delegate-completion-fixture"
+        context_size = 32768
+        formatter = SimpleNamespace(supported_input_media_types={"text"})
+
+        async def count_tokens(self, messages, tools=None, **_kwargs):
+            return 100
+
+        async def __call__(self, messages, **_kwargs):
+            question = next(msg.get_text_content() for msg in messages if msg.role == "user")
+            if question == "子任务":
+                return ChatResponse(content=[TextBlock(text="子任务完成")], is_last=True)
+            hints = [
+                block.hint for msg in messages for block in msg.get_content_blocks("hint")
+                if block.source == "delegate_result"
+            ]
+            parent_hints.append(hints)
+            if not hints and finish_timing == "before_park":
+                await chat_service.run_session(store, child, bus=bus)
+            if hints and finish_timing == "ask_before_final" and not any(
+                result.id == "follow-up" for msg in messages for result in msg.get_content_blocks("tool_result")
+            ):
+                return ChatResponse(content=[
+                    TextBlock(text="询问前的候选结论"),
+                    ToolCallBlock(
+                        id="follow-up", name="AskUser",
+                        input=json.dumps({"questions": ASK_QUESTIONS[:1]}),
+                    ),
+                ], is_last=True)
+            text = "已综合子任务结果" if hints else "先等待子任务"
+            return ChatResponse(content=[TextBlock(text=text)], is_last=True)
+
+    monkeypatch.setenv("ZHIPU_API_KEY", "fixture")
+    monkeypatch.setattr(operation, "OpenAIChatModel", lambda **kwargs: FixtureModel())
+    monkeypatch.setattr(operation.project_repository, "get_by_id", AsyncMock(
+        return_value=SimpleNamespace(environment_type="LOCAL", profile=None),
+    ))
+    monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
+    monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
+
+    await chat_service.run_session(store, parent_with_task, bus=bus)
+    saved_parent = await store.get_run(parent_key)
+    assert saved_parent.phase == ("queued" if finish_timing == "before_park" else "waiting_tasks")
+    events = await store.read_events(parent_key, 0, 100)
+    assert {"TEXT_BLOCK_DELTA", "REPLY_END", "done"}.isdisjoint(event.name for event in events)
+
+    if finish_timing == "approval_timeout":
+        monkeypatch.setattr(chat_service, "APPROVAL_TIMEOUT_SECONDS", 0)
+        call = ToolCallBlock(id="child-call", name="ReadLog", input="{}")
+        await chat_service.park_approval(
+            store, child, {}, operation.ApprovalRequest("child-reply", [call], [False]),
+        )
+        await chat_service.run_session(store, await store.claim(child_key), bus=bus)
+    elif finish_timing in {"after_park", "ask_before_final"}:
+        await chat_service.run_session(store, child, bus=bus)
+
+    resumed = await store.claim(parent_key)
+    assert resumed.trigger.kind == "tasks"
+    assert resumed.turn.id == parent.turn.id
+    task = resumed.delegate_tasks[task_id]
+    expected_result = "工具审批已超时" if finish_timing == "approval_timeout" else "子任务完成"
+    assert task.status == ("failed" if finish_timing == "approval_timeout" else "completed")
+    assert expected_result in (task.error or task.result or "")
+    assert not resumed.approval_routes
+    await chat_service.run_session(store, resumed, bus=bus)
+
+    if finish_timing == "ask_before_final":
+        waiting = await store.get_run(parent_key)
+        assert waiting.phase == "waiting_external"
+        events = await store.read_events(parent_key, 0, 100)
+        assert events[-1].name == "REQUIRE_EXTERNAL_EXECUTION"
+        assert not any(event.name == "TEXT_BLOCK_DELTA" for event in events)
+        await bus.submit(ChatRequest.model_validate({
+            **SESSION,
+            "input": {
+                "type": "external",
+                "external_id": waiting.external.id,
+                "answers": [{"call_id": "follow-up", "answers": [{
+                    "question": ASK_QUESTIONS[0]["question"], "selected": ["日志"],
+                }]}],
+            },
+        }))
+        await chat_service.run_session(store, await store.claim(parent_key), bus=bus)
+
+    assert parent_hints[0] == [] and len(parent_hints) == (3 if finish_timing == "ask_before_final" else 2)
+    hint, = parent_hints[-1]
+    assert expected_result in hint
+    events = await store.read_events(parent_key, 0, 100)
+    assert [event.data["delta"] for event in events if event.name == "TEXT_BLOCK_DELTA"] == ["已综合子任务结果"]
+    assert [event.name for event in events if event.name in {"REPLY_END", "done"}] == ["REPLY_END", "done"]
+    assert await store.get_run(parent_key) is None
+
+
 def test_expired_approval_never_executes(chat_client, monkeypatch):
     client, redis, executed = chat_client
     monkeypatch.setattr(chat_service, "APPROVAL_TIMEOUT_SECONDS", 0.5)
@@ -424,6 +590,7 @@ async def test_steering_http_input_reaches_next_model_call(monkeypatch):
     store = AsyncMock()
     store.redis = None
     store.finish.return_value = datetime.now(timezone.utc)
+    store.park_for_tasks.return_value = False
     model_hints = []
     text = "优先检查配置加载失败"
     payload = {**SESSION, "reply_id": "", "text": text}
@@ -488,130 +655,6 @@ async def test_steering_http_input_reaches_next_model_call(monkeypatch):
     ]
     assert (injected["reply_id"], injected["block_id"]) == (payload["reply_id"], hint.id)
     assert store.finish.await_args.args[-1] is None
-
-
-@pytest.mark.asyncio
-async def test_background_tool_result_reaches_agent_before_turn_finishes(monkeypatch):
-    model_replies = []
-
-    class BackgroundFixtureModel:
-        model = "background-fixture"
-        context_size = 32768
-        formatter = SimpleNamespace(supported_input_media_types={"text"})
-
-        async def count_tokens(self, messages, tools=None, **_kwargs):
-            return 100
-
-        async def __call__(self, messages, **_kwargs):
-            if not model_replies:
-                model_replies.append("tool")
-                call = ToolCallBlock(id="sleep-call", name="SleepTest", input="{}")
-                return ChatResponse(content=[call], is_last=True)
-
-            hints = [block for message in messages for block in message.get_content_blocks("hint")]
-            has_result = any("睡眠测试完成" in str(block.hint) for block in hints)
-            text = "后台结果已收到" if has_result else "后台任务已提交"
-            model_replies.append(text)
-            return ChatResponse(content=[TextBlock(text=text)], is_last=True)
-
-    monkeypatch.setenv("ZHIPU_API_KEY", "fixture")
-    monkeypatch.setattr(operation, "OpenAIChatModel", lambda **kwargs: BackgroundFixtureModel())
-    monkeypatch.setattr(operation, "approval_tool_call", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        operation.project_repository,
-        "get_by_id",
-        AsyncMock(return_value=SimpleNamespace(id="project", environment_type="LOCAL", profile=None)),
-    )
-    monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
-    monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
-    monkeypatch.setattr(session_service, "load_session_state", AsyncMock(return_value=None))
-    calls = AsyncMock()
-    calls.redis = None
-    calls.finish.return_value = datetime.now(timezone.utc)
-    run = SessionRun(
-        trigger=Trigger(id="trigger", kind="message", turn_id="turn", **SESSION),
-        turn=ChatTurn(id="turn", question="测试后台工具", created_at=datetime.now(timezone.utc)),
-        after=0,
-        phase="running",
-    )
-    async with InMemoryMessageBus() as bus, BackgroundTaskManager(message_bus=bus) as manager:
-        await chat_service.run_session(calls, run, background_tools=BackgroundTools(bus, manager))
-
-    events = [(call.args[1], call.args[2]) for call in calls.append_event.await_args_list]
-    tool_results = [data for name, data in events if name == "TOOL_RESULT_END"]
-    assert [result["metadata"]["tool_state"] for result in tool_results] == ["running", "completed"]
-    assert tool_results[0]["reply_id"] == tool_results[1]["reply_id"]
-    assert tool_results[0]["tool_call_id"] == tool_results[1]["tool_call_id"] == "sleep-call"
-    assert model_replies == ["tool", "后台任务已提交", "后台结果已收到"]
-    assert sum(name == "REPLY_END" for name, _ in events) == 1
-    assert calls.mock_calls[-1][0] == "finish"
-    assert calls.finish.await_args.args[-1] is None
-
-
-@pytest.mark.parametrize(
-    ("delivery", "sdk_outcome", "expected"),
-    [
-        ("seen", "completed", "completed"),
-        ("seen", "failed", "failed"),
-        ("seen", "been cancelled", "cancelled"),
-        ("queued", "completed", "completed"),
-        ("queued", "failed", "failed"),
-        ("missing", "completed", "lost"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_resume_settles_background_result_without_task_record(delivery, sdk_outcome, expected):
-    source = json.dumps({"label": "tool_output", "sublabel": "SleepTest · sleep-call"}, ensure_ascii=False)
-    snapshot = AgentState(
-        session_id="session",
-        middle_context={BACKGROUND_PENDING_KEY: {
-            "sleep-call": {
-                "task_id": "missing-task",
-                "reply_id": "reply",
-                "source": source,
-                "seen": False,
-            },
-        }},
-    )
-    snapshot.reply_id = "reply"
-    agent = SimpleNamespace(name="Agent", state=AgentState.model_validate_json(snapshot.model_dump_json()))
-    manager = SimpleNamespace(get_task=AsyncMock(return_value=None))
-    end = ReplyEndEvent(session_id="session", reply_id="reply")
-
-    async def final_reasoning(**_kwargs):
-        yield end
-
-    async with InMemoryMessageBus() as bus:
-        if delivery != "missing":
-            heading = f"<system-notification>Tool 'SleepTest' running in background (id=sleep-call) has {sdk_outcome}"
-            content = (
-                [TextBlock(text=f"{heading}.\n\nResult:\n\n睡眠测试完成。</system-notification>")]
-                if sdk_outcome == "completed"
-                else f"{heading} with no output.</system-notification>"
-            )
-            hint = HintBlock(source=source, hint=content)
-            await bus.queue_push(MessageBusKeys.inbox("session"), hint.model_dump(mode="json"))
-
-        inbox_middleware = InboxMiddleware(message_bus=bus)
-        waiter = WaitForBackgroundToolsMiddleware(BackgroundTools(bus, manager), user_id="project")
-
-        async def resumed_reply(**_kwargs):
-            if delivery != "seen":
-                yield end
-            async for event in inbox_middleware.on_reasoning(agent, {}, final_reasoning):
-                yield event
-
-        async with asyncio.timeout(1):
-            events = [event async for event in waiter.on_reply(agent, {}, resumed_reply)]
-
-    result, = [event for event in events if isinstance(event, ToolResultEndEvent)]
-    assert result.metadata["tool_state"] == expected
-    assert result.state == {"completed": "success", "cancelled": "interrupted"}.get(expected, "error")
-    assert result.reply_id == "reply"
-    assert result.tool_call_id == "sleep-call"
-    assert events.count(end) == 1
-    assert agent.state.middle_context[BACKGROUND_PENDING_KEY] == {}
-    manager.get_task.assert_awaited_once_with("missing-task", user_id="project")
 
 
 @pytest.mark.asyncio

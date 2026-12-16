@@ -2,8 +2,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager, AsyncExitStack
 
-from agentscope.app._manager import BackgroundTaskManager
-from agentscope.app.message_bus import RedisMessageBus
+from agentscope.app.message_bus import MessageBus as AgentMessageBus, RedisMessageBus
 from fastapi import FastAPI
 from numpy.ma.extras import stack
 
@@ -15,10 +14,6 @@ from src.opsagent.schedule.inspection import run_scheduled_session
 from src.opsagent.schedule.notification_dispatcher import notification_lifespan
 from src.opsagent.schemas.session import SessionKey, SessionRun
 from src.opsagent.session.session_service import get_session_store
-from contextlib import  asynccontextmanager
-from agentscope.app._manager import BackgroundTaskManager
-from agentscope.app.message_bus import RedisMessageBus
-from src.opsagent.agent.operation.agent import BackgroundTools
 
 logger = logging.getLogger(__name__)
 SCAN_INTERVAL_SECONDS = 5
@@ -41,14 +36,12 @@ class Dispatcher:
     def __init__(
             self,
             bus: MessageBus,
-            # 星号 * 之后为仅关键字参数：调用时必须写成 background_tools=...
             *,
-            background_tools: BackgroundTools | None = None,
+            inbox_bus: AgentMessageBus | None = None,
     ):
         # 消息总线：既是待调度数据的读取入口，也是等待/唤醒信号的载体
         self.bus = bus
-        # 可选的 SDK 后台任务工具，透传给 run_session，供子 agent 委派等场景使用
-        self.background_tools = background_tools
+        self.inbox_bus = inbox_bus
         # 本进程内正在执行的会话任务；key 存在即视为在跑，用于防止重复认领
         self._running: dict[SessionKey, asyncio.Task[None]] = {}
         # 调度主循环的常驻任务句柄，供退出时取消
@@ -143,7 +136,7 @@ class Dispatcher:
                 self._running[key] = asyncio.create_task(self._execute(run))
 
     async def _execute(self, run: SessionRun) -> None:
-        """执行单个会话的轮次，直到阻塞点（审批/后台任务）或结束"""
+        """执行单个会话的轮次，直到需要人工介入或结束。"""
         try:
             if run.scheduled is not None:
                 # 巡检轮次：共用执行链路，结束后按 fire_id 回写结果、关闭 fire
@@ -152,7 +145,8 @@ class Dispatcher:
             await run_session(
                 self.bus.store,
                 run,
-                background_tools=self.background_tools,
+                inbox_bus=self.inbox_bus,
+                bus=self.bus,
             )
         except Exception:
             # 异常时终态可能没写入成功，保留 claim 记录交给恢复扫描兜底
@@ -173,17 +167,12 @@ async def chat_lifespan(app: FastAPI):
         sdk_bus = await stack.enter_async_context(
             RedisMessageBus(connection_pool=bus.store.redis.connection_pool),
         )
-        manager = await stack.enter_async_context(
-            BackgroundTaskManager(message_bus=sdk_bus),
-        )
-
         app.state.chat_bus = bus
         app.state.sdk_bus = sdk_bus
-        app.state.background_task_manager = manager
 
         await stack.enter_async_context(notification_lifespan())
         await stack.enter_async_context(
-            Dispatcher(bus, background_tools=BackgroundTools(sdk_bus, manager)),
+            Dispatcher(bus, inbox_bus=sdk_bus),
         )
         # 新增：先停任务来源、后停执行器，退出顺序由 AsyncExitStack 保证
         await stack.enter_async_context(ScheduleDispatcher(bus))

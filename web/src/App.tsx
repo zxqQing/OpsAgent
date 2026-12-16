@@ -11,11 +11,13 @@ import AskUserPanel from './AskUserPanel';
 import SchedulesPage from './SchedulesPage';
 import { getProjects, type ProjectSummary } from './projects';
 import {
-  answerAskUser, applyEvent, confirmTool, failReply, getSession, getSessionList, restoreReply, steerChat, streamChat, subscribeChat, waitForApproval,
+  ChatError, answerAskUser, applyEvent, confirmTool, dismissApproval, expireApprovals, failReply, getSession, getSessionList,
+  restoreReply, steerChat, streamChat, subscribeChat, waitForApproval,
   type ChatSession, type DataContent, type Reply, type ReplyStream, type SessionSummary, type ToolStep,
 } from './chat';
 
 type Session = { id: string; projectId: string; title: string; replies: Reply[] };
+type ApprovalReview = { toolKeys: ReadonlySet<string>; focus: () => void };
 const selectionKey = 'opsagent.session-selection';
 
 function readSelection(): { projectId: string; sessionId?: string } {
@@ -73,11 +75,12 @@ function Progress({ tools, live, collapseKey, review }: {
   tools: ToolStep[];
   live: boolean;
   collapseKey?: string;
-  review?: () => void;
+  review?: ApprovalReview;
 }) {
   const [expanded, setExpanded] = useState<{ open: boolean; collapseKey?: string }>();
   const manual = expanded?.collapseKey === collapseKey ? expanded?.open : undefined;
   const open = manual ?? (collapseKey === undefined && (live || tools.some((tool) => tool.status === 'failed')));
+  const canReview = (tool: ToolStep) => tool.status === 'waiting' && review?.toolKeys.has(tool.key);
   return <section className="progress">
     <button className="progress-toggle" type="button" aria-expanded={open} onClick={() => setExpanded({ open: !open, collapseKey })}>
       <ChevronDown size={17} className={open ? '' : 'chevron-closed'} /> 排查进度 <span className="progress-count">{tools.length} 项</span>
@@ -97,7 +100,7 @@ function Progress({ tools, live, collapseKey, review }: {
               {running && tool.backgroundTaskId ? '后台运行中' : toolStatus[tool.status]}
             </span>
             {tool.confirmed === true && tool.status !== 'allowed' && <span className="step-state">审核已允许</span>}
-            {tool.status === 'waiting' && review && <button type="button" className="text-button" onClick={review}>查看审核</button>}
+            {canReview(tool) && <button type="button" className="text-button" onClick={review?.focus}>查看审核</button>}
             {tool.input !== undefined && tool.status !== 'waiting' && <details className="tool-details">
               <summary>工具参数</summary><pre>{formatInput(tool.input)}</pre>
             </details>}
@@ -109,11 +112,11 @@ function Progress({ tools, live, collapseKey, review }: {
         </li>;
       })}
     </ol>}
-    {!open && review && <button type="button" className="text-button collapsed-review" onClick={review}>查看审核</button>}
+    {!open && tools.some(canReview) && <button type="button" className="text-button collapsed-review" onClick={review?.focus}>查看审核</button>}
   </section>;
 }
 
-function ReplyView({ reply, review }: { reply: Reply; review?: () => void }) {
+function ReplyView({ reply, review }: { reply: Reply; review?: ApprovalReview }) {
   const live = reply.status === 'streaming' || reply.status === 'waiting';
   const done = reply.status === 'done';
   const latestText = reply.blocks.filter((block) => block.kind === 'text' && block.text.trim()).at(-1);
@@ -151,7 +154,7 @@ function ReplyView({ reply, review }: { reply: Reply; review?: () => void }) {
       case 'progress':
         return <Progress key={block.key} tools={block.tools} live={live}
           collapseKey={done ? 'done' : index < latestTextIndex ? latestText?.key : undefined}
-          review={block.tools.some((tool) => tool.status === 'waiting') ? review : undefined} />;
+          review={review} />;
     }
   };
 
@@ -213,7 +216,10 @@ export default function App() {
   const session = sessions.find((item) => item.id === activeId && item.projectId === projectId);
   const selectedSummary = summaries.find((item) => item.session_id === activeId);
   const latest = session?.replies.at(-1);
-  const approval = detailLoading || detailError ? undefined : latest?.approval;
+  const approvals = detailLoading || detailError || latest?.turnEnded ? undefined : latest?.approvals;
+  const approval = approvals?.[0];
+  const nextApprovalExpiry = approvals?.reduce((earliest, { expiresAt }) => Math.min(earliest, expiresAt ?? Infinity), Infinity);
+  const latestReplyId = latest?.id;
   const askPrompt = detailLoading || detailError ? undefined : latest?.askPrompt;
   const currentProject = session?.projectId || projectId;
   const selectedProject = projects.find((project) => project.project_id === currentProject);
@@ -221,11 +227,20 @@ export default function App() {
   const projectRows = currentProject && !selectedProject
     ? [{ project_id: currentProject, name: currentProject }, ...projects]
     : projects;
-  const steeringReplyId = busy && !latest?.turnEnded ? (approval?.replyId ?? latest?.steeringReplyId) : undefined;
+  const steeringReplyId = busy && !latest?.turnEnded ? latest?.steeringReplyId : undefined;
   const steeringOutbox = latest?.pendingSupplements ?? [];
   const sendingText = latest?.turnEnded ? undefined : sendingSupplement;
   const canSubmit = Boolean(!askPrompt && draft.trim() && !sendingSupplement && !detailLoading
     && !(activeId && (!session || detailError)) && (busy ? steeringReplyId : !approval));
+
+  useEffect(() => {
+    if (!activeId || !latestReplyId || nextApprovalExpiry === undefined || !Number.isFinite(nextApprovalExpiry)) return;
+    const target = { project_id: projectId, session_id: activeId };
+    const timer = window.setTimeout(() => {
+      updateReply(target, latestReplyId, (reply) => expireApprovals(reply, Date.now()));
+    }, Math.max(0, nextApprovalExpiry - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [activeId, projectId, latestReplyId, nextApprovalExpiry]);
 
   useEffect(() => {
     if (initial.projectId && initial.sessionId) void loadSession(initial.projectId, initial.sessionId);
@@ -312,7 +327,7 @@ export default function App() {
           const error = reply.finishReason === 'exceed_max_iters' ? '诊断达到步骤上限，已保留收到的内容。' : '诊断未完成，已保留收到的内容。';
           return failReply(reply, error);
         }
-        return { ...reply, status: 'done', approval: undefined };
+        return { ...reply, status: 'done', approvals: undefined };
       });
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -473,24 +488,30 @@ export default function App() {
 
   async function confirm(confirmed: boolean) {
     const controller = running.current;
-    if (!session || !latest || !approval || !controller || confirmingApproval.current === approval.id) return;
+    if (!session || !latest || !approval || !controller || approval.submitting || confirmingApproval.current === approval.id) return;
     const target = { project_id: session.projectId, session_id: session.id };
     confirmingApproval.current = approval.id;
 
     const updateApproval = (submitting: boolean, error?: string) => {
-      updateReply(target, latest.id, (reply) => reply.approval?.id === approval.id
-        ? { ...reply, approval: { ...reply.approval, submitting, error } }
-        : reply);
+      updateReply(target, latest.id, (reply) => ({
+        ...reply,
+        approvals: reply.approvals?.map((item) => item.id === approval.id ? { ...item, submitting, error } : item),
+      }));
     };
 
     updateApproval(true);
     try {
       await confirmTool(target, approval.id, confirmed, controller.signal);
     } catch (error) {
-      if (confirmingApproval.current === approval.id) confirmingApproval.current = undefined;
       if (!controller.signal.aborted) {
-        updateApproval(false, error instanceof Error ? error.message : '审核提交失败。');
+        if (error instanceof ChatError && error.status === 409) {
+          updateReply(target, latest.id, (reply) => dismissApproval(reply, approval.id));
+        } else {
+          updateApproval(false, error instanceof Error ? error.message : '审核提交失败。');
+        }
       }
+    } finally {
+      if (confirmingApproval.current === approval.id) confirmingApproval.current = undefined;
     }
   }
 
@@ -616,7 +637,10 @@ export default function App() {
           {detailLoading ? <p className="reply-status" role="status"><LoaderCircle size={15} className="spin" />正在读取会话…</p>
             : detailError && activeId ? <p className="reply-error" role="alert">{detailError} <button className="text-button" onClick={() => void loadSession(projectId, activeId)}>重试</button></p>
             : session?.replies.map((reply) => <ReplyView key={reply.id} reply={reply}
-              review={approval && reply.approval?.id === approval.id ? () => approvalHeading.current?.focus() : undefined} />)}
+              review={approval && reply.id === latestReplyId ? {
+                toolKeys: new Set(approval.calls.map((call) => `${approval.replyId}:${call.id}`)),
+                focus: () => approvalHeading.current?.focus(),
+              } : undefined} />)}
         </div> : <div className="welcome">
           <div className="welcome-intro">
             <img className="assistant-mark welcome-avatar" src={opsAgentAvatar} alt="" />
@@ -667,11 +691,13 @@ export default function App() {
               </div>
             </li>}
           </ul>}
-        {approval && <section className="composer-panel approval-panel" aria-labelledby="approval-title">
+        {approval && <section key={approval.id} className="composer-panel approval-panel" aria-labelledby="approval-title">
           <header className="composer-panel-header">
             <h2 id="approval-title" ref={approvalHeading} tabIndex={-1}><Shield size={17} aria-hidden="true" />工具执行审核</h2>
+            {approvals && approvals.length > 1 && <span className="approval-queue" role="status">另有 {approvals.length - 1} 项待审核</span>}
           </header>
           <div className="composer-panel-body">
+            {approval.agentName && <p className="approval-agent">由 {approval.agentName} 发起</p>}
             <ul className="approval-list">{approval.calls.map((call) => <li key={call.id}>
               <h3>{call.name}</h3><pre>{formatInput(call.input) ?? '无参数'}</pre>
             </li>)}</ul>
