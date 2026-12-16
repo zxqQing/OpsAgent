@@ -4,11 +4,9 @@ from contextlib import asynccontextmanager, AsyncExitStack
 
 from agentscope.app.message_bus import MessageBus as AgentMessageBus, RedisMessageBus
 from fastapi import FastAPI
-from numpy.ma.extras import stack
 
 from src.opsagent.agent.operation.chat import finish_turn, run_session
 from src.opsagent.bus.message_bus import MessageBus
-from src.opsagent.config import redis
 from src.opsagent.schedule.dispatcher import ScheduleDispatcher
 from src.opsagent.schedule.inspection import run_scheduled_session
 from src.opsagent.schedule.notification_dispatcher import notification_lifespan

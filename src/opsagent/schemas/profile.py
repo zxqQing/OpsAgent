@@ -3,13 +3,7 @@
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-
-DiscoverableProfileField = Literal[
-    "services", "service_instances", "configs", "service_modules", "service_sources",
-    "dependencies", "middleware", "logs", "monitoring", "capabilities", "connectivity",
-]
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 
 class ProfileRecord(BaseModel):
@@ -90,6 +84,10 @@ class SourceOrigin(ProfileRecord):
     service_modules: list[SourceModule] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
+class SourceOriginV3(SourceOrigin):
+    status: Literal["COMPLETED", "FAILED"]
+
+
 class ServiceSource(ProfileRecord):
     modules: dict[str, str] = Field(description="仓库相对模块目录到模块内入口文件及行号的映射")
     declared_dependencies: list[str] = Field(
@@ -107,9 +105,16 @@ class ProcessProfile(ProfileRecord):
     port: int | None = Field(default=None, ge=1, le=65535)
 
 
-class ServiceProfile(WorkloadProfile):
-    source: ServiceSource | None = Field(default=None, exclude_if=lambda value: value is None)
+class ServiceRuntimeProfile(WorkloadProfile):
     processes: list[ProcessProfile] = Field(default_factory=list, exclude_if=lambda value: not value)
+
+
+class ServiceProfile(ServiceRuntimeProfile):
+    source: ServiceSource | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class ServiceProfileV3(ServiceRuntimeProfile):
+    sources: dict[Literal["local", "git"], ServiceSource] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class MiddlewareProfile(WorkloadProfile):
@@ -177,14 +182,6 @@ class ConfigRecord(ProfileRecord):
     evidence_ids: list[str] = Field(default_factory=list)
 
 
-class DependencyRecord(ProfileRecord):
-    from_service_id: str
-    to_id: str
-    to_type: Literal["service", "middleware"]
-    kind: Literal["DECLARED", "VERIFIED", "INFERRED"] = "DECLARED"
-    evidence_ids: list[str] = Field(default_factory=list)
-
-
 class MiddlewareRecord(ProfileRecord):
     middleware_id: str
     type: str
@@ -238,12 +235,6 @@ class RequiredConfigurationRecord(ProfileRecord):
     status: Literal["NOT_CONFIGURED", "DENIED", "UNKNOWN"] = "UNKNOWN"
 
 
-class ConflictRecord(ProfileRecord):
-    field: str
-    values: list[Any]
-    evidence_ids: list[str] = Field(default_factory=list)
-
-
 class ProfileIssue(ProfileRecord):
     """发现结束时随档案保存的问题。"""
 
@@ -254,16 +245,35 @@ class ProfileIssue(ProfileRecord):
     evidence_ids: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
-class ProjectProfile(ProfileRecord):
-    """保存到 project.profile 的服务、容器与日志快照。"""
-
-    schema_version: Literal["2"] = "2"
+class ProfileSnapshot(ProfileRecord):
     project_path: str | None = None
     collected_on: date
     server: ServerProfile
-    source: SourceOrigin | None = Field(default=None, exclude_if=lambda value: value is None)
-    services: dict[str, ServiceProfile] = Field(default_factory=dict)
     middleware: dict[str, MiddlewareProfile] = Field(default_factory=dict)
     issues: list[ProfileIssue] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+
+class ProjectProfile(ProfileSnapshot):
+    """保存到 project.profile 的单来源档案。"""
+
+    schema_version: Literal["2"] = "2"
+    source: SourceOrigin | None = Field(default=None, exclude_if=lambda value: value is None)
+    services: dict[str, ServiceProfile] = Field(default_factory=dict)
+
+
+class ProjectProfileV3(ProfileSnapshot):
+    """此前已生成的多来源档案，仅用于读取。"""
+
+    schema_version: Literal["3"]
+    sources: dict[Literal["local", "git"], SourceOriginV3] = Field(default_factory=dict)
+    services: dict[str, ServiceProfileV3] = Field(default_factory=dict)
+
+
+StoredProjectProfile = ProjectProfile | ProjectProfileV3
+_stored_profile_adapter = TypeAdapter(StoredProjectProfile)
+
+
+def read_project_profile(value: Any) -> StoredProjectProfile:
+    return _stored_profile_adapter.validate_python(value)
 

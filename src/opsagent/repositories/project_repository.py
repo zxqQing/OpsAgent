@@ -1,5 +1,5 @@
 import asyncio
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -7,16 +7,21 @@ from sqlalchemy.orm import Session
 
 from src.opsagent.database.database import get_engine
 from src.opsagent.schemas.profile import ProjectProfile
-from src.opsagent.schemas.project import CreateProjectRequest, Project, ProjectSummary
+from src.opsagent.schemas.project import CreateProjectRequest, Project, ProjectDetail, ProjectSummary
+from src.opsagent.tools.redaction import redact_lines
 
 
 async def list_projects() -> list[ProjectSummary]:
     def load_projects() -> list[ProjectSummary]:
         with Session(get_engine()) as session:
             rows = session.execute(
-                select(Project.id, Project.name).order_by(Project.created_at.desc(), Project.id)
+                select(Project.id, Project.name, Project.environment_type, Project.status)
+                .order_by(Project.created_at.desc(), Project.id)
             )
-            return [ProjectSummary(project_id=project_id, name=name) for project_id, name in rows]
+            return [
+                ProjectSummary(project_id=project_id, name=name, environment_type=environment, status=status)
+                for project_id, name, environment, status in rows
+            ]
 
     return await asyncio.to_thread(load_projects)
 
@@ -27,9 +32,9 @@ async def create(request: CreateProjectRequest) -> Project:
     source = request.source_config
     source_config = None
     if source is not None:
-        source_config = source.model_dump(exclude_none=True)
-        if source.git_token is not None:
-            source_config["git_token"] = source.git_token.get_secret_value()
+        source_config = source.model_dump(exclude_none=True) or None
+        if source.git is not None and source.git.git_token is not None:
+            source_config["git"]["git_token"] = source.git.git_token.get_secret_value()
     project = Project(
         id=str(uuid4()),
         name=request.name,
@@ -67,14 +72,44 @@ async def get_by_id(project_id: str) -> Project | None:
     return await asyncio.to_thread(load_project)
 
 
-async def get_git_token(project_id: str) -> str | None:
-    """从项目源码配置中读取 Git 凭据。"""
-    def load_token() -> str | None:
+async def get_detail(project_id: str) -> ProjectDetail | None:
+    def load_detail() -> ProjectDetail | None:
         with Session(get_engine()) as session:
-            token = Project.source_config["git_token"].as_string()
-            return session.scalar(select(token).where(Project.id == project_id))
+            statement = select(
+                Project.id, Project.name, Project.environment_type, Project.status, Project.project_path, Project.profile,
+            ).where(Project.id == project_id)
+            row = session.execute(statement).one_or_none()
+            if row is None:
+                return None
+            return ProjectDetail(
+                project_id=row.id, name=row.name, environment_type=row.environment_type, status=row.status,
+                project_path=row.project_path, profile=_redact_profile_values(row.profile),
+            )
 
-    return await asyncio.to_thread(load_token)
+    return await asyncio.to_thread(load_detail)
+
+
+def _redact_profile_values(value: Any) -> Any:
+    # 服务名和路径可以是映射的键，保留映射形状以便档案通过结构校验。
+    if isinstance(value, dict):
+        return {key: _redact_profile_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_profile_values(item) for item in value]
+    if isinstance(value, str):
+        return "\n".join(redact_lines(value.split("\n")))
+    return value
+
+
+async def mark_discovery_running(project_id: str) -> None:
+    def update_project() -> None:
+        with Session(get_engine()) as session, session.begin():
+            project = session.get(Project, project_id)
+            if project is None:
+                raise ValueError(f"项目不存在: {project_id}")
+            project.status = "RUNNING"
+
+    await asyncio.to_thread(update_project)
+
 
 async def finish_discovery(
     project_id: str, *, status: Literal["COMPLETED", "PARTIAL", "FAILED"],

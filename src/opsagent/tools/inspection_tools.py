@@ -10,7 +10,7 @@ from agentscope.tool import FunctionTool, ToolChunk
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from src.opsagent.schemas.profile import LogFile, ProjectProfile, WorkloadProfile
+from src.opsagent.schemas.profile import LogFile, StoredProjectProfile, WorkloadProfile
 from src.opsagent.tools.docker_tools import validate_docker_name
 from src.opsagent.tools.environment import Environment, OutputLimitExceeded
 from src.opsagent.tools.redaction import redact_lines
@@ -73,7 +73,7 @@ class _InspectionTool[Input: _ServiceInput](FunctionTool):
     input_model: type[Input]
     operation: str
 
-    def __init__(self, environment: Environment, profile: ProjectProfile):
+    def __init__(self, environment: Environment, profile: StoredProjectProfile):
         self._environment = environment
         self._profile = profile
         super().__init__(

@@ -1,5 +1,4 @@
 import json
-from collections.abc import Callable
 from contextlib import aclosing
 
 from agentscope.message import TextBlock, ToolResultState

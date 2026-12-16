@@ -20,7 +20,7 @@ def call_create_qcode_project(project_path: str | Path | None = None) -> dict[st
         "name": "qcode-local-test",
         "environment_type": "LOCAL",
         "project_path": str(root),
-        "source_config": {"kind": "local", "local_path": str(root)},
+        "source_config": {"local": {"local_path": str(root)}},
     }
     with httpx.Client(base_url=base_url, timeout=httpx.Timeout(30, connect=5), trust_env=False) as client:
         response = client.post("/projects", json=payload)
