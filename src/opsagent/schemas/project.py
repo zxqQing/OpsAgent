@@ -1,5 +1,5 @@
 
-from typing import Literal
+from typing import ClassVar, Literal
 import uuid
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from src.opsagent.database.base import Base
+from src.opsagent.schemas.profile import StoredProjectProfile
 
 
 class Project(Base):
@@ -55,9 +56,19 @@ class Project(Base):
         onupdate=func.now()
     )
 
+ProjectStatus = Literal["PENDING", "RUNNING", "WAITING_CONFIRMATION", "COMPLETED", "PARTIAL", "FAILED"]
+
+
 class ProjectSummary(BaseModel):
     project_id: str
     name: str
+    environment_type: Literal["LOCAL", "SSH"]
+    status: ProjectStatus
+
+
+class ProjectDetail(ProjectSummary):
+    project_path: str | None
+    profile: StoredProjectProfile | None
 
 
 class ConnectionRequest(BaseModel):
@@ -105,46 +116,53 @@ class ConnectionRequest(BaseModel):
         return self
 
 
-class SourceConfigRequest(BaseModel):
-    """与部署位置独立的源码来源。"""
-
+class SourceDirectoryRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    kind: Literal["git", "local"]
-    git_url: str | None = Field(default=None, min_length=1, max_length=2048)
-    git_token: SecretStr | None = Field(default=None, exclude=True)
-    ref: str | None = Field(default=None, min_length=1, max_length=255)
-    local_path: str | None = Field(default=None, min_length=1, max_length=1024)
     subdir: str | None = Field(default=None, min_length=1, max_length=1024)
 
     @model_validator(mode="after")
-    def validate_source(self):
-        if self.git_token is not None:
-            url = urlsplit(self.git_url or "")
-            token = self.git_token.get_secret_value()
-            if self.kind != "git" or url.scheme != "https" or url.hostname != "github.com" or url.port not in (None, 443):
-                raise ValueError("GitHub Token 只支持 https://github.com 仓库")
-            if not token or len(token) > 512 or any(c.isspace() or ord(c) < 32 for c in token):
-                raise ValueError("GitHub Token 格式无效")
+    def validate_subdir(self):
         if self.subdir:
             path = PurePosixPath(self.subdir)
             if path.is_absolute() or ".." in path.parts or any(c in self.subdir for c in "\\:\x00"):
-                raise ValueError("subdir 必须是源码根目录内的相对路径")
+                raise ValueError("源码子目录必须是源码根目录内的相对路径")
             self.subdir = None if path == PurePosixPath(".") else path.as_posix()
+        return self
 
-        if self.kind == "local":
-            if not self.local_path or not Path(self.local_path).is_absolute() or "\x00" in self.local_path:
-                raise ValueError("local_path 必须是 OpsAgent 主机上的绝对路径")
-            if self.git_url is not None or self.ref is not None:
-                raise ValueError("本地源码配置只接受 local_path 和 subdir")
-        else:
-            if self.local_path is not None or not self.git_url or not self._valid_git_url(self.git_url):
-                raise ValueError("git_url 必须是无内嵌凭据的 HTTP(S) 或 SSH 仓库地址")
-            if self.ref and (
-                self.ref.startswith(("-", "+"))
-                or any(c.isspace() or ord(c) < 32 or c in "~^:?*[\\" for c in self.ref)
-            ):
-                raise ValueError("ref 必须是有效的分支、标签或提交")
+
+class LocalSourceRequest(SourceDirectoryRequest):
+    kind: ClassVar[Literal["local"]] = "local"
+    local_path: str = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def validate_path(self):
+        if not Path(self.local_path).is_absolute() or "\x00" in self.local_path:
+            raise ValueError("本地源码路径必须是 OpsAgent 主机上的绝对路径")
+        return self
+
+
+class GitSourceRequest(SourceDirectoryRequest):
+    git_url: str = Field(min_length=1, max_length=2048)
+    git_token: SecretStr | None = Field(default=None, exclude=True)
+    ref: str | None = Field(default=None, min_length=1, max_length=255)
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if not self._valid_git_url(self.git_url):
+            raise ValueError("仓库地址必须是无内嵌凭据的 HTTP(S) 或 SSH 地址")
+        if self.git_token is not None:
+            url = urlsplit(self.git_url)
+            token = self.git_token.get_secret_value()
+            if url.scheme != "https" or url.hostname != "github.com" or url.port not in (None, 443):
+                raise ValueError("GitHub Token 只支持 https://github.com 仓库")
+            if not token or len(token) > 512 or any(c.isspace() or ord(c) < 32 for c in token):
+                raise ValueError("GitHub Token 格式无效")
+        if self.ref and (
+            self.ref.startswith(("-", "+"))
+            or any(c.isspace() or ord(c) < 32 or c in "~^:?*[\\" for c in self.ref)
+        ):
+            raise ValueError("ref 必须是有效的分支、标签或提交")
         return self
 
     @staticmethod
@@ -162,6 +180,13 @@ class SourceConfigRequest(BaseModel):
         )
 
 
+class ProjectSourcesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    local: LocalSourceRequest | None = None
+    git: GitSourceRequest | None = None
+
+
 class CreateProjectRequest(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -170,10 +195,10 @@ class CreateProjectRequest(BaseModel):
 
     environment_type: Literal["LOCAL", "SSH"]
 
-    project_path: str | None = None
+    project_path: str | None = Field(default=None, max_length=1024)
 
     connection: ConnectionRequest | None = None
-    source_config: SourceConfigRequest | None = None
+    source_config: ProjectSourcesRequest | None = None
 
 
     @model_validator(mode="after")

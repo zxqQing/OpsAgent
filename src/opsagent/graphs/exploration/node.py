@@ -26,11 +26,11 @@ from src.opsagent.graphs.exploration.agent_history import AgentOutputCapture, Ag
 from src.opsagent.graphs.exploration.context import DiscoveryContext
 from src.opsagent.graphs.exploration.profile_merge import build_project_profile, merge_discovery_results
 from src.opsagent.graphs.exploration.runtime_inventory import collect_runtime_inventory, scoped_runtime_tools
-from src.opsagent.graphs.exploration.state import AgentState
+from src.opsagent.graphs.exploration.state import AgentState, SourceRun
 from src.opsagent.prompt.UserPrompt import EXPLORATION_USER_PROMPT
 from src.opsagent.repositories import project_repository
 from src.opsagent.schemas.profile import ProfileIssue, ProjectProfile
-from src.opsagent.schemas.project import SourceConfigRequest
+from src.opsagent.schemas.project import LocalSourceRequest
 from src.opsagent.tools.environment import Environment, LocalEnvironment, open_project_environment
 from src.opsagent.tools.file_tools import build_file_tools
 from src.opsagent.tools.host import inspect_available_tools, inspect_host
@@ -59,22 +59,16 @@ async def load_project_node(state: AgentState) -> dict:
     project = await project_repository.get_by_id(state["project_id"])
     if project is None:
         raise ValueError(f"项目不存在: {state['project_id']}")
-    source = SourceConfigRequest.model_validate({
-        key: value for key, value in project.source_config.items() if key != "git_token"
-    }) if project.source_config else None
-    source_kind = source.kind if source else "未配置"
-    _print_discovery_progress(state, f"项目配置已加载，部署环境 {project.environment_type}，源码 {source_kind}", started_at=started_at)
+    local = (project.source_config or {}).get("local")
+    local_source = LocalSourceRequest.model_validate(local) if local is not None else None
+    source_scope = "本地目录" if local_source is not None else "未配置本地目录"
+    _print_discovery_progress(state, f"项目配置已加载，部署环境 {project.environment_type}，源码扫描 {source_scope}", started_at=started_at)
     return {
         "environment_type": project.environment_type,
         "project_path": project.project_path,
         "connection_config": project.connection_config,
-        "source_config": source,
-        "git_url": source.git_url if source else None,
-        "git_ref": (source.ref or "HEAD") if source and source.kind == "git" else None,
-        "git_commit": None,
-        "source_root": None,
-        "source_status": "NOT_CONFIGURED",
-        "source_note": None,
+        "local_source": local_source,
+        "source_run": None,
         "status": "RUNNING",
     }
 
@@ -131,33 +125,17 @@ async def scan_host_node(
     return {"host_info": [host], "available_tools": tools}
 
 
-async def prepare_source_node(state: AgentState, runtime: Runtime[DiscoveryContext]) -> dict:
-    config = state.get("source_config")
-    if config is None:
-        return {}
+async def _prepare_source(state: AgentState, config: LocalSourceRequest) -> SourceRun:
     started_at = perf_counter()
-    _print_discovery_progress(state, "正在准备 Git 源码" if config.kind == "git" else "正在准备本地源码")
+    _print_discovery_progress(state, "正在准备本地源码")
     try:
-        token = None
-        if config.kind == "git":
-            token_started_at = perf_counter()
-            _print_discovery_progress(state, "正在读取项目 Git 凭据")
-            token = await project_repository.get_git_token(state["project_id"])
-            _print_discovery_progress(state, "Git 凭据读取完成", started_at=token_started_at)
-        root, commit, note = await prepare_source(
-            config, runtime.context["source_resources"], git_token=token,
-            progress=lambda message: _print_discovery_progress(state, message),
-        )
+        root, commit, note = await prepare_source(config)
     except (SourcePreparationError, OSError, TimeoutError) as exc:
-        reason = str(exc) if isinstance(exc, SourcePreparationError) else "无法读取源码目录或 Git 操作失败。"
+        reason = str(exc) if isinstance(exc, SourcePreparationError) else "无法读取本地源码目录。"
         _print_discovery_progress(state, f"源码准备失败。{reason} 继续检查部署环境", started_at=started_at)
-        return {
-            "source_status": "FAILED",
-            "source_note": reason,
-            "errors": [{"operation": "prepare_source", "reason": reason}],
-        }
+        return {"root": None, "commit": None, "note": reason}
     _print_discovery_progress(state, "源码准备完成", started_at=started_at)
-    return {"source_root": str(root), "git_commit": commit, "source_note": note, "source_status": "READY"}
+    return {"root": str(root), "commit": commit, "note": note}
 
 
 async def _invoke_agent(
@@ -277,12 +255,13 @@ async def _run_exploration(
         "project_path": state.get("project_path"),
     }
     if agent_name == "source":
-        source = state["source_config"]
+        source = state["local_source"]
+        run = state["source_run"]
+        assert source is not None and run is not None
         project_info = {
-            "kind": source.kind if source else None,
-            "ref": state.get("git_ref"),
-            "commit": state.get("git_commit"),
-            "subdir": source.subdir if source else None,
+            "kind": source.kind,
+            "commit": run["commit"],
+            "subdir": source.subdir,
         }
     update, result, reason = await _run_agent_task(
         state, agent_factory, agent_name=agent_name, result_type=result_type, template=EXPLORATION_USER_PROMPT,
@@ -291,8 +270,6 @@ async def _run_exploration(
     )
     if result is None:
         update["errors"] = [{"operation": f"discover_{agent_name}", "reason": reason}]
-        if agent_name == "source":
-            update.update(source_status="FAILED", source_note=reason)
         return update
 
     if agent_name == "service":
@@ -300,9 +277,6 @@ async def _run_exploration(
         counts = f"业务服务 {len(result['services'])}，运行实例 {len(result['service_instances'])}，中间件 {len(result['middleware'])}"
     else:
         counts = f"源码模块 {len(result['service_modules'])}，源码关联服务 {len(result['service_sources'])}"
-        update.update(source_status="READY")
-        if state.get("source_status") == "FAILED":
-            update["source_note"] = None
     task_ref = {key: update[f"{agent_name}_history"][0][key] for key in ("task_id", "round")}
     update[f"{agent_name}_results"] = [{**task_ref, "result": result}]
     update["errors"] = result["errors"]
@@ -350,18 +324,14 @@ async def planner_node(state: AgentState, runtime: Runtime[DiscoveryContext]) ->
     targets = {(item["kind"], item["target"]) for item in gaps}
     containers = [row for row in inventory.get("containers", []) if round_no == 1 or ("container", row["name"]) in targets]
     processes = [row for row in inventory.get("processes", []) if round_no == 1 or ("process", str(row["pid"])) in targets]
-    source_needed = (
-        bool(state.get("source_config")) if round_no == 1
-        else bool(state.get("source_root")) and ("source", "service_modules") in targets
-    )
-    source = state.get("source_config")
+    scan_source = state["local_source"] is not None and (round_no == 1 or ("source", "local") in targets)
     history, result, reason = await _run_agent_task(
         planning_state, lambda: get_planner_agent(checkpointer=runtime.context["agent_checkpointer"]),
         agent_name="planner", result_type=DiscoveryPlan,
         template="轮次 {round_no}\n项目 {project}\n已确认的容器 {containers}\n已确认的进程 {processes}\n可补查缺口 {gaps}",
         round_no=round_no, project={
             "path": state.get("project_path"), "environment": state["environment_type"],
-            "source": source.kind if source_needed and source else None,
+            "source": "local" if scan_source else None,
         }, containers=containers, processes=processes, gaps=gaps,
     )
     assigned = (result or {}).get("service") or {}
@@ -378,16 +348,14 @@ async def planner_node(state: AgentState, runtime: Runtime[DiscoveryContext]) ->
             ),
             "containers": list(planned_names), "pids": list(planned_pids),
         } if names or pids else None,
-        "source": ((result or {}).get("source") or "识别源码模块、入口、构建文件和声明依赖。") if source_needed else None,
+        "source": ((result or {}).get("source") or "识别源码模块、入口、构建文件和声明依赖。") if scan_source else None,
     }
     errors = list(observed.get("errors", []))
     if reason:
         errors.append({"operation": "plan_discovery", "reason": reason})
         _print_discovery_progress(state, "[planner] 已用确认过的项目范围生成备用任务")
     service_dispatch = f"{len(planned_names)} 个容器、{len(planned_pids)} 个进程" if plan["service"] else "跳过"
-    source_dispatch = source.kind if plan["source"] and source else "跳过"
-    if plan["source"] and round_no > 1:
-        source_dispatch = "复用已准备源码"
+    source_dispatch = "本地目录" if scan_source else "跳过"
     _print_discovery_progress(
         state, f"第 {round_no} 轮任务已分派，service {service_dispatch}，source {source_dispatch}", started_at=started_at,
     )
@@ -467,30 +435,35 @@ async def service_exploration_node(state: AgentState, runtime: Runtime[Discovery
 
 
 async def source_exploration_node(state: AgentState, runtime: Runtime[DiscoveryContext]) -> dict:
-    """在源码分支准备 Git 或本地源码，然后分析模块和声明依赖。"""
+    """扫描已配置的本地源码。"""
     task = state["discovery_plan"]["source"]
-    if not task:
-        _print_discovery_progress(state, f"[source] 第 {state['discovery_round']} 轮跳过，当前无源码任务")
+    config = state["local_source"]
+    if not task or config is None:
         return {}
-    _print_discovery_progress(state, f"[source] 第 {state['discovery_round']} 轮分支启动")
-    try:
-        prepared = await prepare_source_node(state, runtime) if state["discovery_round"] == 1 else {}
-    except Exception as error:
-        reason = f"源码准备失败（{type(error).__name__}）。"
-        _print_discovery_progress(state, reason)
-        return {"source_status": "FAILED", "source_note": reason, "errors": [{"operation": "prepare_source", "reason": reason}]}
-
-    source_state = {**state, **prepared}
-    if not source_state.get("source_root"):
-        _print_discovery_progress(state, "[source] 源码未就绪，结束当前分支")
-        return prepared
-    result = await _run_exploration(
-        source_state, lambda: get_source_agent(
-            build_file_tools(LocalEnvironment(), source_state["source_root"], os_name=platform.system(), source_only=True),
+    prepared = state["source_run"]
+    if prepared is None:
+        try:
+            prepared = await _prepare_source(state, config)
+        except Exception as error:
+            prepared = {
+                "root": None, "commit": None,
+                "note": f"源码准备失败（{type(error).__name__}）。",
+            }
+    root = prepared["root"]
+    if root is None:
+        return {"source_run": prepared, "errors": [
+            {"operation": "prepare_source", "reason": prepared["note"], "target_id": "local"},
+        ]}
+    update = await _run_exploration(
+        {**state, "source_run": prepared}, lambda: get_source_agent(
+            build_file_tools(LocalEnvironment(), root, os_name=platform.system(), source_only=True),
             checkpointer=runtime.context["agent_checkpointer"],
         ), agent_name="source", result_type=SourceDiscoveryResult, task=task,
     )
-    return {**prepared, **result}
+    return {**update, "source_run": prepared, "errors": [
+        {**error, "target_id": "/".join(filter(None, ("local", error.get("target_id"))))}
+        for error in update.get("errors", [])
+    ]}
 
 
 async def merge_profile_node(state: AgentState) -> dict:
@@ -529,7 +502,7 @@ def _profile_gaps(state: AgentState, profile: ProjectProfile) -> list[dict]:
     gaps = [{"kind": "container", "target": row["name"]} for row in inventory.get("containers", []) if row["name"] not in complete_names]
     gaps.extend({"kind": "process", "target": str(row["pid"])} for row in inventory.get("processes", []) if row["pid"] not in complete_pids)
     if profile.source is not None and not profile.source.service_modules:
-        gaps.append({"kind": "source", "target": "service_modules"})
+        gaps.append({"kind": "source", "target": profile.source.kind})
     return gaps
 
 
@@ -548,7 +521,8 @@ async def reviewer_node(state: AgentState, runtime: Runtime[DiscoveryContext]) -
         return {"review_result": review, "project_profile": None}
 
     gaps = _profile_gaps(state, validated)
-    eligible = [gap for gap in gaps if gap["kind"] != "source" or state.get("source_root")]
+    source_available = (state["source_run"] or {}).get("root") is not None
+    eligible = [gap for gap in gaps if gap["kind"] != "source" or source_available]
     if state["discovery_round"] >= MAX_DISCOVERY_ROUNDS:
         eligible = []
     profile_info = {
@@ -556,7 +530,7 @@ async def reviewer_node(state: AgentState, runtime: Runtime[DiscoveryContext]) -
         "services": {name: {"containers": [c.name for c in entry.containers], "pids": [p.pid for p in entry.processes]}
                      for name, entry in validated.services.items()},
         "middleware": {name: [c.name for c in entry.containers] for name, entry in validated.middleware.items()},
-        "source_modules": len(validated.source.service_modules) if validated.source else None,
+        "source_modules": len(validated.source.service_modules) if validated.source is not None else None,
     }
     history, result, reason = await _run_agent_task(
         state, lambda: get_reviewer_agent(checkpointer=runtime.context["agent_checkpointer"]),

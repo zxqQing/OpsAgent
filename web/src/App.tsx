@@ -9,7 +9,8 @@ import remarkGfm from 'remark-gfm';
 import opsAgentAvatar from './assets/opsagent-avatar.png';
 import AskUserPanel from './AskUserPanel';
 import SchedulesPage from './SchedulesPage';
-import { getProjects, type ProjectSummary } from './projects';
+import ProjectArchivePage from './ProjectArchivePage';
+import { getProjects, isDiscovering, type ArchiveProject } from './projects';
 import {
   ChatError, answerAskUser, applyEvent, confirmTool, dismissApproval, expireApprovals, failReply, getSession, getSessionList,
   restoreReply, steerChat, streamChat, subscribeChat, waitForApproval,
@@ -184,7 +185,7 @@ export default function App() {
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
   const [activeId, setActiveId] = useState(initial.sessionId);
   const [projectId, setProjectId] = useState(initial.projectId);
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projects, setProjects] = useState<ArchiveProject[]>([]);
   const [projectListState, setProjectListState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [projectListRetry, setProjectListRetry] = useState(0);
   const [projectExpanded, setProjectExpanded] = useState(true);
@@ -201,7 +202,7 @@ export default function App() {
   const [sendingSupplement, setSendingSupplement] = useState<string>();
   const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [showSchedules, setShowSchedules] = useState(false);
+  const [view, setView] = useState<'chat' | 'archive' | 'schedules'>('chat');
   const [busy, setBusy] = useState(false);
   const running = useRef<AbortController | null>(null);
   const steeringRequest = useRef<AbortController | null>(null);
@@ -263,16 +264,26 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    setProjectListState('loading');
-    void getProjects(controller.signal).then((items) => {
-      if (controller.signal.aborted) return;
-      setProjects(items);
-      setProjectListState('ready');
-    }).catch(() => {
-      if (!controller.signal.aborted) setProjectListState('error');
-    });
-    return () => controller.abort();
-  }, [projectListRetry]);
+    let timer: number;
+    async function load() {
+      try {
+        const items = await getProjects(controller.signal);
+        if (controller.signal.aborted) return;
+        setProjects(items);
+        setProjectListState('ready');
+        if (view === 'archive' && items.some(({ status }) => isDiscovering(status))) {
+          timer = window.setTimeout(load, 2500);
+        }
+      } catch {
+        if (!controller.signal.aborted) setProjectListState('error');
+      }
+    }
+    void load();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [projectListRetry, view]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -298,10 +309,10 @@ export default function App() {
     };
   }, [projectId, listRetry]);
   useLayoutEffect(() => {
-    if (!showSchedules && stickToEnd.current && viewport.current) {
+    if (view === 'chat' && stickToEnd.current && viewport.current) {
       viewport.current.scrollTop = activeId ? viewport.current.scrollHeight : 0;
     }
-  }, [activeId, session, sendingSupplement, showSchedules, steeringOutbox.length]);
+  }, [activeId, session, sendingSupplement, view, steeringOutbox.length]);
 
   function updateReply(session: ChatSession, replyId: string, update: (reply: Reply) => Reply) {
     setSessions((items) => items.map((item) => item.id === session.session_id && item.projectId === session.project_id
@@ -534,17 +545,17 @@ export default function App() {
   };
 
   function renderSession(item: SessionSummary) {
-    const active = !showSchedules && item.session_id === activeId;
+    const active = view === 'chat' && item.session_id === activeId;
     return <button key={item.session_id} type="button" className={`session${active ? ' active' : ''}`}
       aria-current={active ? 'true' : undefined} onClick={() => {
-        setShowSchedules(false);
+        setView('chat');
         selectSession(item.session_id);
       }} title={item.title}>
       {item.title}
     </button>;
   }
 
-  return <div className={`workspace${collapsed ? ' rail-collapsed' : ''}`}>
+  return <div className={`workspace${collapsed ? ' rail-collapsed' : ''}${view === 'archive' ? ' is-project-archive' : ''}`}>
     {drawerOpen && <button className="drawer-backdrop" type="button" aria-label="关闭侧栏" onClick={() => setDrawerOpen(false)} />}
     <aside className={`sidebar${drawerOpen ? ' is-open' : ''}`}>
       <div className="brand-row">
@@ -556,25 +567,28 @@ export default function App() {
         <button type="button" className="icon-button mobile-close" aria-label="关闭侧栏" onClick={() => setDrawerOpen(false)}><X size={20} /></button>
       </div>
       <button type="button" className="new-chat" onClick={() => {
-        setShowSchedules(false);
+        setView('chat');
         selectSession();
         requestAnimationFrame(() => composer.current?.focus());
       }} aria-label="新聊天" title="新聊天">
         <Plus size={20} /><span className="rail-label">新聊天</span>
       </button>
       <button className="nav-item schedule-nav" type="button" aria-label="定时任务" title="定时任务"
-        aria-current={showSchedules ? 'page' : undefined} onClick={() => {
+        aria-current={view === 'schedules' ? 'page' : undefined} onClick={() => {
           setComposerProjectOpen(false);
           setDrawerOpen(false);
-          setShowSchedules(true);
+          setView('schedules');
         }}>
         <CalendarClock size={19} aria-hidden="true" /><span className="rail-label">定时任务</span>
       </button>
-      <Dropdown menu={projectMenu} trigger={['click']} placement="bottomLeft">
-        <button className="nav-item project-archive" type="button" aria-label="项目档案" aria-haspopup="menu" title="项目档案">
-          <FileText size={19} /><span className="rail-label">项目档案</span>
-        </button>
-      </Dropdown>
+      <button className="nav-item project-archive" type="button" aria-label="项目档案" title="项目档案"
+        aria-current={view === 'archive' ? 'page' : undefined} onClick={() => {
+          setComposerProjectOpen(false);
+          setDrawerOpen(false);
+          setView('archive');
+        }}>
+        <FileText size={19} /><span className="rail-label">项目档案</span>
+      </button>
       <div className="sidebar-scroll rail-label">
         <section className="project-section" aria-labelledby="project-heading">
           <div className="sidebar-section-heading">
@@ -586,7 +600,7 @@ export default function App() {
             return <div key={project_id}>
               <div className={`project-row${selected ? ' is-current' : ''}`}>
                 <button className="project-row-name" type="button" aria-current={selected ? 'true' : undefined}
-                  title={name} onClick={() => selectProject(project_id)}>
+                  title={name} onClick={() => { setView('chat'); selectProject(project_id); }}>
                   {selected && projectExpanded ? <FolderOpen size={18} /> : <Folder size={18} />}
                   <span>{name}</span>
                 </button>
@@ -616,8 +630,14 @@ export default function App() {
       <div className="sidebar-foot"><button type="button" className="nav-item" title="设置" aria-label="设置" onClick={openSettings}><Settings size={22} /><span className="rail-label">设置</span></button></div>
     </aside>
 
-    {showSchedules && <SchedulesPage projects={projectRows} currentProject={currentProject} onOpenSidebar={() => setDrawerOpen(true)} />}
-    <main className={`main${activeId ? '' : ' is-empty'}`} hidden={showSchedules}>
+    {view === 'schedules' && <SchedulesPage projects={projectRows} currentProject={currentProject} onOpenSidebar={() => setDrawerOpen(true)} />}
+    {view === 'archive' && <ProjectArchivePage projects={projects} listState={projectListState} initialProject={currentProject}
+      onOpenSidebar={() => setDrawerOpen(true)} onRetry={() => setProjectListRetry((attempt) => attempt + 1)}
+      onCreated={(project) => {
+        setProjects((items) => [project, ...items.filter((item) => item.project_id !== project.project_id)]);
+        setProjectListRetry((attempt) => attempt + 1);
+      }} />}
+    <main className={`main${activeId ? '' : ' is-empty'}`} hidden={view !== 'chat'}>
       <header className="topbar">
         <button type="button" className="icon-button mobile-menu" aria-label="打开侧栏" onClick={() => setDrawerOpen(true)}><Menu size={22} /></button>
         <Dropdown menu={projectMenu} trigger={['click']} placement="bottomLeft">

@@ -32,6 +32,7 @@ async def discover_project(project_id: str, discovery_id: str, connection: Conne
         if connection.private_key is not None:
             context["ssh_private_key"] = connection.private_key.get_secret_value()
     try:
+        await project_repository.mark_discovery_running(project_id)
         result = await graph.ainvoke({
             "project_id": project_id,
             "discovery_id": discovery_id,

@@ -25,8 +25,7 @@ def call_create_redbook_project() -> dict[str, str]:
             "private_key_path": key_path,
         },
         "source_config": {
-            "kind": "local",
-            "local_path": r"D:\zxq\redbook-project",
+            "local": {"local_path": r"D:\zxq\redbook-project"},
         },
     }
     with httpx.Client(base_url=base_url, timeout=httpx.Timeout(3600, connect=10), trust_env=False) as client:

@@ -113,6 +113,8 @@ def merge_discovery_results(state: AgentState) -> dict[str, list[dict]]:
         for source, destination in {**RESULT_FIELDS[result_key], "unknown_items": "unknown_items"}.items():
             for row in result.get(source, []):
                 record = dict(row)
+                if result_key == "source_results" and source == "unknown_items":
+                    record["target_id"] = "/".join(filter(None, ("local", record.get("target_id"))))
                 if "evidence_ids" in record:
                     record["evidence_ids"] = [ids.get(ref, ref) for ref in record["evidence_ids"]]
                 observed = [record["container"]] if record.get("container") else record.get("containers", [])
@@ -213,8 +215,9 @@ def build_project_profile(state: AgentState, results: dict[str, list[dict]]) -> 
     host = next(iter(state.get("host_info", [])), {})
     source = _attach_source(state, results, services)
     notes = [UnknownItem.model_validate(item).as_note() for item in results.get("unknown_items", [])]
-    if state.get("source_note"):
-        notes.append(state["source_note"])
+    run = state["source_run"]
+    if run is not None and run["note"]:
+        notes.append(f"local · {run['note']}")
     return ProjectProfile(
         project_path=state.get("project_path"),
         collected_on=datetime.now(UTC).date(),
@@ -249,11 +252,10 @@ def _host_endpoint(host: str | None, port: int | None) -> str | None:
 def _attach_source(
     state: AgentState, results: dict[str, list[dict]], services: dict[str, ServiceProfile],
 ) -> SourceOrigin | None:
-    config = state.get("source_config")
-    if config is None:
+    config = state["local_source"]
+    run = state["source_run"]
+    if config is None or run is None:
         return None
-    location = config.git_url if config.kind == "git" else config.local_path
-    assert location is not None
     prefix = PurePosixPath(config.subdir or ".")
     modules = []
     for item in results.get("service_modules", []):
@@ -269,4 +271,4 @@ def _attach_source(
                 modules={(prefix / path).as_posix(): entry for path, entry in item.get("modules", {}).items()},
                 declared_dependencies=item.get("declared_dependencies", []),
             )
-    return SourceOrigin(kind=config.kind, location=location, commit=state.get("git_commit"), service_modules=modules)
+    return SourceOrigin(kind=config.kind, location=config.local_path, commit=run["commit"], service_modules=modules)

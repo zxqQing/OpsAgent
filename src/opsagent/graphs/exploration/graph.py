@@ -1,6 +1,5 @@
 """项目环境发现图。"""
 
-from contextlib import ExitStack
 from typing import cast
 
 from langchain_core.runnables import RunnableConfig
@@ -67,14 +66,12 @@ class DiscoveryGraph:
         # 本地运行也需要非空上下文，供节点写入本次连接。
         run_context["environment"] = None
         run_context["agent_checkpointer"] = _create_agent_checkpointer()
-        with ExitStack() as resources:
-            run_context["source_resources"] = resources
-            try:
-                return await self._graph.ainvoke(input, config, context=run_context, **kwargs)
-            finally:
-                environment = cast(Environment | None, run_context.pop("environment", None))
-                if environment is not None:
-                    await environment.close()
+        try:
+            return await self._graph.ainvoke(input, config, context=run_context, **kwargs)
+        finally:
+            environment = cast(Environment | None, run_context.pop("environment", None))
+            if environment is not None:
+                await environment.close()
 
     def get_graph(self, *args, **kwargs):
         return self._graph.get_graph(*args, **kwargs)

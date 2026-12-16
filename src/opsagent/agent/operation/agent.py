@@ -22,13 +22,11 @@ from agentscope.state import AgentState
 from agentscope.tool import Bash, Edit, Read, Toolkit, Write, ToolBase, AskUser, PowerShell, Glob, Grep
 
 from src.opsagent.agent.operation.approval_agent import approval_tool_call
-from src.opsagent.bus.message_bus import MessageBus
 from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt, SCHEDULED_SYSTEM_PROMPT
 from src.opsagent.repositories import project_repository
 from src.opsagent.runtime.steering import agent_session_id
-from src.opsagent.schemas.profile import ProjectProfile
+from src.opsagent.schemas.profile import StoredProjectProfile
 from src.opsagent.schemas.project import Project
-from src.opsagent.schemas.session import SessionRun
 from src.opsagent.tools.delegate_agent_tools import DelegateTaskTool, DelegateTaskMiddleware, DelegateInboxMiddleware
 from src.opsagent.tools.environment import Environment
 from src.opsagent.tools.inspection_tools import ReadProjectLogs, GetContainerStatus
@@ -144,7 +142,7 @@ def _build_agent(
         # 启用 Steering，允许在运行中注入用户引导消息。
         middlewares=middlewares,
     )
-async def load_scheduled_agent(env:Environment,profile:ProjectProfile) -> Agent:
+async def load_scheduled_agent(env: Environment, profile: StoredProjectProfile) -> Agent:
     # 必须构造状态实例，直接给 AgentState 类赋值会污染全局类属性
     state = AgentState()
     # 只读模式：读类工具与可识别的只读命令自动放行，写操作直接拒绝；

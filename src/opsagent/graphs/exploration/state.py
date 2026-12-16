@@ -3,7 +3,13 @@ from typing import Annotated, Literal, TypedDict
 
 from src.opsagent.graphs.exploration.agent_history import AgentRun
 from src.opsagent.schemas.profile import ProjectProfile
-from src.opsagent.schemas.project import SourceConfigRequest
+from src.opsagent.schemas.project import LocalSourceRequest
+
+
+class SourceRun(TypedDict):
+    root: str | None
+    commit: str | None
+    note: str | None
 
 
 class AgentState(TypedDict):
@@ -15,13 +21,8 @@ class AgentState(TypedDict):
     environment_type: Literal["LOCAL", "SSH"]  # 本次运行通过本机或 SSH 访问目标环境
     project_path: str | None  # 目标环境中的项目目录，未知时为 None
     connection_config: dict | None  # 项目保存的 SSH 主机连接配置，本地项目为 None
-    source_config: SourceConfigRequest | None
-    git_url: str | None
-    git_ref: str | None
-    git_commit: str | None
-    source_root: str | None
-    source_status: Literal["NOT_CONFIGURED", "READY", "FAILED"]
-    source_note: str | None
+    local_source: LocalSourceRequest | None
+    source_run: SourceRun | None
 
     # 主机基础扫描
     host_info: list[dict]        # 各目标主机的基础信息，如主机标识、操作系统和架构

@@ -2,7 +2,7 @@
 
 import json
 
-from src.opsagent.schemas.profile import ProjectProfile
+from src.opsagent.schemas.profile import read_project_profile
 from src.opsagent.schemas.project import Project
 from src.opsagent.tools.redaction import redact
 
@@ -279,7 +279,7 @@ def build_diagnosis_system_prompt(project: Project | None) -> str:
     if project.profile is None:
         return prompt
 
-    profile = ProjectProfile.model_validate(project.profile)
+    profile = read_project_profile(project.profile)
     archive = profile.model_dump(mode="json", exclude_none=True)
     services = archive.pop("services")
     middleware = archive.pop("middleware")

@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from uuid import uuid4
 import json
 from agentscope.message import UserMsg
-from agentscope.tool import Glob, Grep, Read, Toolkit
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -12,7 +11,7 @@ from src.opsagent.agent.operation.agent import load_scheduled_agent
 from src.opsagent.agent.operation.chat import finish_turn
 from src.opsagent.database.database import get_engine
 from src.opsagent.repositories import project_repository
-from src.opsagent.schemas.profile import ProjectProfile
+from src.opsagent.schemas.profile import read_project_profile
 from src.opsagent.schemas.project import Project
 from src.opsagent.schemas.schedule import InspectionResult, NotificationOutbox, ScheduleFire
 from src.opsagent.schemas.session import SessionRun
@@ -38,7 +37,7 @@ async def run_scheduled_session(store: SessionStore, run: SessionRun) -> None:
     stage = "读取项目档案"
 
     try:
-        profile = ProjectProfile.model_validate(project.profile)
+        profile = read_project_profile(project.profile)
         project_json = json.dumps(
             redact(profile.model_dump(mode="json", exclude_none=True)),
             ensure_ascii=False,

@@ -40,15 +40,15 @@ def test_project_list_is_sorted_and_exposes_only_summary_fields(monkeypatch):
                         environment_type="SSH",
                         created_at=datetime(2026, 1, day),
                         connection_config={"host": "internal.example"},
-                        source_config={"git_token": "test-token"},
+                        source_config={"git": {"git_token": "test-token"}},
                     ))
 
             response = client.get("/projects")
             assert response.status_code == 200
             assert response.json() == [
-                {"project_id": "a", "name": "项目 A"},
-                {"project_id": "c", "name": "项目 C"},
-                {"project_id": "b", "name": "项目 B"},
+                {"project_id": "a", "name": "项目 A", "environment_type": "SSH", "status": "PENDING"},
+                {"project_id": "c", "name": "项目 C", "environment_type": "SSH", "status": "PENDING"},
+                {"project_id": "b", "name": "项目 B", "environment_type": "SSH", "status": "PENDING"},
             ]
     finally:
         engine.dispose()
