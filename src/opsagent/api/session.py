@@ -9,7 +9,7 @@ router = APIRouter()
 
 
 @router.get("/sessions")
-async def get_session_list(project_id: Annotated[str, Query(min_length=1)]) -> list[SessionSummary]:
+async def get_session_list(project_id: Annotated[str | None, Query(min_length=1)] = None) -> list[SessionSummary]:
     return await session_service.get_session_list(project_id)
 
 

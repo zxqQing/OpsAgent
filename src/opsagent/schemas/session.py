@@ -41,6 +41,7 @@ class ChatTurn(BaseModel):
 
 
 class SessionSummary(BaseModel):
+    project_id: str
     session_id: str
     title: str
     updated_at: datetime
@@ -98,7 +99,7 @@ class Trigger(BaseModel):
     # 触发器唯一标识，每次入队重新生成，用于执行权校验
     id: str
     # 触发类型：message 为普通用户消息，resume 为审批结果恢复
-    kind: Literal["message", "resume", "external","tasks"]
+    kind: Literal["message", "resume", "external", "tasks", "interrupt"]
     # 所属项目与会话，组合成运行时存储的隔离键
     project_id: str
     session_id: str
@@ -149,14 +150,13 @@ class SessionRun(BaseModel):
     # 定时巡检的触发 ID 和任务描述快照随轮次持久化。
     scheduled: ScheduledInspection | None = None
     # 运行阶段：queued 待调度 / running 执行中 / waiting_approval 等待人工审批
-    phase: Literal["queued", "running", "waiting_approval","waiting_external","waiting_tasks"] = "queued"
+    phase: Literal["queued", "running", "waiting_approval","waiting_external","waiting_tasks","stopping",] = "queued"
     # 挂起审批时保存的 Agent 快照，用于恢复后续跑
     agent_state: dict[str, Any] | None = None
     # 当前待人工确认的审批记录，无审批时为 None
     approval: ApprovalRecord | None = None
     # 询问用户
     external: ExternalRecord | None = None
-
     # 子 Agent 的运行名称，也用于显示子审批卡片。
     agent_name: DelegateAgentName | None = None
     delegate_parent: DelegateParent | None = None   # 子 run 指回父 session、父 turn 和自己的 task_id，用来确认子任务归属
@@ -173,3 +173,4 @@ class SessionRun(BaseModel):
     delegate_tasks: dict[str, DelegateTaskRecord] = Field(default_factory=dict)
     # 父 run approval_id → task_id，用来把某次审批决定交给正确的子 run
     approval_routes: dict[str, str] = Field(default_factory=dict)
+    stop_requested: bool = False

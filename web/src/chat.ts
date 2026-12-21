@@ -20,7 +20,7 @@ export type Approval = {
   submitting?: boolean;
   error?: string;
 };
-export type ToolStatus = 'queued' | 'waiting' | 'awaiting_answer' | 'allowed' | 'running' | 'done' | 'denied' | 'failed';
+export type ToolStatus = 'queued' | 'waiting' | 'awaiting_answer' | 'allowed' | 'running' | 'done' | 'denied' | 'failed' | 'interrupted';
 
 type TextBlock = { kind: 'text' | 'thinking'; key: string; text: string; complete: boolean };
 export type DataContent = { key: string; mediaType: string; name: string; base64: string; url: string };
@@ -41,7 +41,7 @@ export type ToolStep = {
 type ProgressBlock = { kind: 'progress'; key: string; tools: ToolStep[] };
 type ReplyBlock = TextBlock | ProgressBlock | DataBlock | HintBlock | SteeringBlock;
 type StreamEvent = { id: string; name: string; data: Record<string, unknown> };
-export type SessionSummary = { session_id: string; title: string; updated_at: string };
+export type SessionSummary = ChatSession & { title: string; updated_at: string };
 type SavedTurn = { id: string; question: string; events: StreamEvent[] };
 export type SessionDetail = SessionSummary & {
   turns: SavedTurn[];
@@ -55,9 +55,10 @@ export type ReplyStream = (
 ) => Promise<void>;
 export type Reply = {
   id: string;
+  turnId?: string;
   question: string;
   blocks: ReplyBlock[];
-  status: 'streaming' | 'waiting' | 'done' | 'error';
+  status: 'streaming' | 'waiting' | 'done' | 'error' | 'interrupted';
   approvals?: Approval[];
   askPrompt?: AskPrompt;
   error?: string;
@@ -77,9 +78,9 @@ export class ChatError extends Error {
   }
 }
 
-async function getHistory<T>(path: string, projectId: string, signal: AbortSignal): Promise<T> {
-  const query = new URLSearchParams({ project_id: projectId });
-  const response = await fetch(`/api/sessions${path}?${query}`, { signal });
+async function getHistory<T>(path: string, signal: AbortSignal, projectId?: string): Promise<T> {
+  const query = projectId === undefined ? '' : `?${new URLSearchParams({ project_id: projectId })}`;
+  const response = await fetch(`/api/sessions${path}${query}`, { signal });
   if (!response.ok) {
     const error: unknown = await response.json().catch(() => null);
     throw new ChatError((object(error) && string(error.detail)) || '读取会话失败。', response.status);
@@ -88,11 +89,15 @@ async function getHistory<T>(path: string, projectId: string, signal: AbortSigna
 }
 
 export function getSessionList(projectId: string, signal: AbortSignal) {
-  return getHistory<SessionSummary[]>('', projectId, signal);
+  return getHistory<SessionSummary[]>('', signal, projectId);
+}
+
+export function getRecentSessions(signal: AbortSignal) {
+  return getHistory<SessionSummary[]>('', signal);
 }
 
 export function getSession(session: ChatSession, signal: AbortSignal) {
-  return getHistory<SessionDetail>(`/${encodeURIComponent(session.session_id)}`, session.project_id, signal);
+  return getHistory<SessionDetail>(`/${encodeURIComponent(session.session_id)}`, signal, session.project_id);
 }
 
 function parseApproval(data: StreamEvent['data']): Approval | undefined {
@@ -176,7 +181,7 @@ export async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenera
   }
 }
 
-async function submitInput(session: ChatSession, input: ChatInput, signal: AbortSignal): Promise<string> {
+async function submitInput(session: ChatSession, input: ChatInput, signal: AbortSignal) {
   const operation = { message: '诊断请求', approval: '审核提交', external: '答复提交' }[input.type];
   let response: Response;
   try {
@@ -194,8 +199,8 @@ async function submitInput(session: ChatSession, input: ChatInput, signal: Abort
     const detail = object(error) ? string(error.detail) : '';
     throw new ChatError(detail || `${operation}失败（HTTP ${response.status}）。`, response.status);
   }
-  const { after } = await response.json();
-  return String(after);
+  const { after, turn_id } = await response.json();
+  return { after: String(after), turnId: string(turn_id) };
 }
 
 export async function streamChat(
@@ -204,8 +209,10 @@ export async function streamChat(
   onEvent: (event: StreamEvent) => void,
   onApproval: (approval: Approval) => void,
   signal: AbortSignal,
+  onAccepted: (turnId: string) => void,
 ): Promise<void> {
-  const after = await submitInput(session, { type: 'message', text }, signal);
+  const { after, turnId } = await submitInput(session, { type: 'message', text }, signal);
+  if (turnId && !signal.aborted) onAccepted(turnId);
   await subscribeChat(session, after, onEvent, onApproval, signal);
 }
 
@@ -251,6 +258,24 @@ export async function confirmTool(session: ChatSession, approvalId: string, conf
 
 export async function answerAskUser(session: ChatSession, externalId: string, answers: ExternalAnswerGroup[], signal: AbortSignal): Promise<void> {
   await submitInput(session, { type: 'external', external_id: externalId, answers }, signal);
+}
+
+export async function stopChat(session: ChatSession, turnId: string, signal: AbortSignal): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/chat/sessions/${encodeURIComponent(session.session_id)}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: session.project_id, turn_id: turnId }),
+      signal,
+    });
+  } catch {
+    throw new ChatError('无法提交停止请求，请检查连接后重试。');
+  }
+  if (response.status !== 202) {
+    const error: unknown = await response.json().catch(() => null);
+    throw new ChatError((object(error) && string(error.detail)) || '停止请求失败，请重试。', response.status);
+  }
 }
 
 export async function steerChat(session: ChatSession, replyId: string, text: string, signal: AbortSignal): Promise<string> {
@@ -337,7 +362,7 @@ export function failReply(reply: Reply, error: string): Reply {
 }
 
 export function restoreReply(turn: SavedTurn, active: boolean, cached?: Reply): Reply {
-  let reply: Reply = { id: turn.id, question: turn.question, blocks: [], status: 'streaming' };
+  let reply: Reply = { id: turn.id, turnId: turn.id, question: turn.question, blocks: [], status: 'streaming' };
   for (const event of turn.events) {
     reply = applyEvent(reply, event);
     if (event.name === 'REQUIRE_USER_CONFIRM') {
@@ -349,13 +374,13 @@ export function restoreReply(turn: SavedTurn, active: boolean, cached?: Reply): 
   }
   if (!active) {
     return {
-      ...reply, status: reply.status === 'error' ? 'error' : 'done', approvals: undefined, askPrompt: undefined,
+      ...reply, status: reply.status === 'error' || reply.status === 'interrupted' ? reply.status : 'done',
+      approvals: undefined, askPrompt: undefined,
       turnEnded: true, steeringReplyId: undefined, pendingSupplements: undefined,
     };
   }
-  // A newly started reply has a local React ID until it is restored from the server.
   const knownReplyId = cached?.steeringReplyId;
-  const sameTurn = cached?.id === turn.id || Boolean(knownReplyId && (
+  const sameTurn = cached?.turnId === turn.id || Boolean(knownReplyId && (
     reply.steeringReplyId === knownReplyId || turn.events.some((event) => event.data.reply_id === knownReplyId)
   ));
   if (sameTurn && !reply.turnEnded) {
@@ -397,6 +422,17 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
   const { name, data } = event;
   const replyId = string(data.reply_id);
   const blockId = string(data.block_id);
+  if (name === 'done' && data.reason === 'interrupted') {
+    const blocks = reply.blocks.map((block) => block.kind === 'progress' ? {
+      ...block,
+      tools: block.tools.map((tool) => ['done', 'denied', 'failed'].includes(tool.status)
+        ? tool : { ...tool, status: 'interrupted' as const }),
+    } : block);
+    return {
+      ...reply, blocks, status: 'interrupted', turnEnded: true, error: undefined,
+      approvals: undefined, askPrompt: undefined, steeringReplyId: undefined, pendingSupplements: undefined,
+    };
+  }
   // A chat_error without a cursor can indicate an expired replay rather than a finished turn.
   if (name === 'done' || (name === 'chat_error' && event.id)) {
     return { ...reply, turnEnded: true, steeringReplyId: undefined, pendingSupplements: undefined, askPrompt: undefined };
@@ -496,7 +532,8 @@ export function applyEvent(reply: Reply, event: StreamEvent): Reply {
     const state = string(data.state).toLowerCase();
     return updateTool(reply, key, {
       backgroundTaskId: undefined,
-      status: state === 'success' || state === 'completed' ? 'done' : state === 'denied' ? 'denied' : 'failed',
+      status: state === 'success' || state === 'completed' ? 'done'
+        : state === 'denied' || state === 'interrupted' ? state : 'failed',
     });
   }
   return reply;

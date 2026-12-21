@@ -48,31 +48,7 @@ HOST = os.getenv("OPSAGENT_HOST", "127.0.0.1")
 PORT = int(os.getenv("OPSAGENT_PORT", "8000"))
 
 
-async def chat_events(message: str) -> AsyncIterator[str]:
-    """将 agent_chat 的文本片段包装为 SSE 事件流。"""
-    try:
-        from opsagent.agent.chat import chat as agent_chat
 
-        async for text in agent_chat(message):
-            data = json.dumps({"text": text}, ensure_ascii=False)
-            yield f"event: delta\ndata: {data}\n\n"
-    except Exception:
-        yield 'event: chat_error\ndata: {"message":"模型调用失败，请重试"}\n\n'
-        return
-    yield "event: done\ndata: {}\n\n"
-
-
-@app.get(
-    "/chat",
-    responses={200: {"content": {"text/event-stream": {}}}},
-    response_class=StreamingResponse,
-)
-async def chat(message: Annotated[str, Query(min_length=1)]) -> StreamingResponse:
-    return StreamingResponse(
-        chat_events(message),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
 
 
 @app.get("/health")

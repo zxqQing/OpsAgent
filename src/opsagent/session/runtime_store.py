@@ -132,15 +132,20 @@ class SessionStore:
 
     @overload
     async def enqueue_message(
+        self, key: SessionKey, question: str, *, with_receipt: Literal[True],
+    ) -> EnqueueReceipt: ...
+
+    @overload
+    async def enqueue_message(
         self, key: SessionKey, question: str, *, source: Literal["scheduled"],
         fire_id: str, task_snapshot: str,
     ) -> EnqueueReceipt: ...
 
     async def enqueue_message(
         self, key: SessionKey, question: str, *, source: Literal["user", "scheduled"] = "user",
-        fire_id: str | None = None, task_snapshot: str | None = None,
+        fire_id: str | None = None, task_snapshot: str | None = None, with_receipt: bool = False,
     ) -> int | EnqueueReceipt:
-        """普通消息返回事件游标，定时消息按 fire_id 返回可重试的入队回执。"""
+        """消息可返回含轮次 ID 的回执，定时消息按 fire_id 保留回执供重试。"""
         scheduled = None
         receipt_key = None
         if source == "scheduled":
@@ -188,13 +193,12 @@ class SessionStore:
             # 4.3 以当前时间戳作为 score 写入 due 有序集合，
             #     调度器扫描 due 时即可发现并认领这个待执行会话
             pipe.zadd(_DUE, {_member(key): now.timestamp()})
-            # 普通用户消息只需返回事件游标，无回执概念
-            if receipt_key is None:
+            if receipt_key is None and not with_receipt:
                 return after
-            # 首次定时入队：回执与 run、due 在同一事务写入，要么一起成功要么一起失败，
-            # 不会出现"入队成功但回执丢失"导致重投时重复建轮次
             receipt = EnqueueReceipt(project_id=key[0], session_id=key[1], turn_id=turn.id, after=after)
-            pipe.set(receipt_key, receipt.model_dump_json())
+            if receipt_key is not None:
+                # 定时回执与 run 一起写入，避免重投时重复建轮次。
+                pipe.set(receipt_key, receipt.model_dump_json())
             return receipt
 
         watched_keys = [_run_key(key), _stream_key(key)]
@@ -213,7 +217,7 @@ class SessionStore:
             approval_conflict = "该审批已处理或失效。"
             external_conflict = "该提问已处理或失效。"
             requested_run = _parse_run(await pipe.get(_run_key(key)))
-            if requested_run is None:
+            if requested_run is None or requested_run.stop_requested:
                 raise ChatConflict(approval_conflict if isinstance(input, ApprovalInput) else external_conflict)
 
             run = requested_run
@@ -234,7 +238,7 @@ class SessionStore:
                     await pipe.watch(_run_key(target_key))
                     # 拿到子agent的sessionRun
                     child = _parse_run(await pipe.get(_run_key(target_key)))
-                    if child is None:
+                    if child is None or child.stop_requested:
                         raise ChatConflict(approval_conflict)
                     link = child.delegate_parent
                     if link is None or (link.session_id, link.turn_id, link.task_id) != (
@@ -321,7 +325,7 @@ class SessionStore:
 
         async def enqueue(pipe):
             parent = _parse_run(await pipe.get(_run_key(parent_key)))
-            if not _matches(parent, parent_run) or parent.delegate_parent is not None:
+            if not _matches(parent, parent_run) or parent.stop_requested or parent.delegate_parent is not None:
                 raise ChatConflict("当前轮次无法派发子任务。")
 
             if task_id in parent.delegate_tasks:
@@ -354,7 +358,7 @@ class SessionStore:
 
     @staticmethod
     def _trigger(
-        key: SessionKey, turn_id: str, kind: Literal["message", "resume", "external", "tasks"],
+        key: SessionKey, turn_id: str, kind: Literal["message", "resume", "external", "tasks", "interrupt"],
         confirmed: bool | None = None, external_id: str | None = None,
     ) -> Trigger:
         """构造触发器；kind 区分普通消息触发与审批恢复触发"""
@@ -369,7 +373,7 @@ class SessionStore:
         return [_key(member) for member in members]
 
     async def running_sessions(self) -> list[SessionKey]:
-        """取出当前标记为运行中的会话，供进程重启时识别中断的任务"""
+        """取出正在运行或需要收尾的会话。"""
         return [_key(member) for member in await self.redis.smembers(_RUNNING)]
 
     async def claim(self, key: SessionKey) -> SessionRun | None:
@@ -391,9 +395,8 @@ class SessionStore:
             # 读取当前轮次状态（WATCH 模式下 get 会立刻返回真实值）
             run = _parse_run(await pipe.get(_run_key(key)))
 
-            # 情况一：轮次已被删除（上一轮已正常结束）或已被其他调度者认领为 running。
-            # 这类 due 记录是扫描与状态更新之间残留的脏数据，顺手清理后放弃认领
-            if run is None or run.phase in {"running", "waiting_tasks"}:
+            # 停止请求由调度器的中断分支处理，普通认领只清理残留的 due 项。
+            if run is None or run.stop_requested or run.phase in {"running", "waiting_tasks"}:
                 # 进入事务模式后从 due 集合移除残留成员
                 pipe.multi()
                 pipe.zrem(_DUE, _member(key))
@@ -473,6 +476,22 @@ class SessionStore:
             if not _matches(current, run):
                 raise RuntimeError("诊断轮次已失去执行权")
 
+            current.agent_state = state
+            if isinstance(record, ApprovalRecord):
+                current.phase = "waiting_approval"
+                current.approval = record
+                event_name = "REQUIRE_USER_CONFIRM"
+            else:
+                current.phase = "waiting_external"
+                current.external = record
+                event_name = "REQUIRE_EXTERNAL_EXECUTION"
+
+            if current.stop_requested:
+                # 保留 SDK 快照供中断恢复，继续让调度器追踪该轮。
+                pipe.multi()
+                pipe.set(_run_key(key), current.model_dump_json())
+                return
+
             parent = None
             event_data = data
             if link is not None:
@@ -498,17 +517,6 @@ class SessionStore:
             # 从目标事件流取游标。子审批使用父流游标，支持 SSE 断线回放。
             seq = await _cursor(pipe, event_key) + 1
 
-            # 审批记录和恢复快照保存在实际等待审批或回答的 run 上。
-            current.agent_state = state
-            if isinstance(record, ApprovalRecord):
-                current.phase = "waiting_approval"
-                current.approval = record
-                event_name = "REQUIRE_USER_CONFIRM"
-            else:
-                current.phase = "waiting_external"
-                current.external = record
-                event_name = "REQUIRE_EXTERNAL_EXECUTION"
-
             # 快照、路由和卡片一起提交，前端收到卡片时路由已经可用。
             pipe.multi()
             pipe.set(_run_key(key), current.model_dump_json())
@@ -528,17 +536,18 @@ class SessionStore:
 
     async def finish(
         self, run: SessionRun, state: dict | None, error: str | None, *, child_result: str | None = None,
+        interrupted: bool = False,
     ) -> datetime | None:
         """结束本轮诊断：汇总本轮事件、写入终态、归档历史并清理所有运行状态。
 
-        这是每轮对话的统一结算入口（正常结束、异常兜底、审批超时都走这里），幂等：
-        若执行权校验失败说明本轮已被其他流程结束，直接返回 None，不重复归档。
+        普通结算要求执行权有效且未收到停止请求。停止结算等待 SDK 和子任务收尾。
 
         参数:
             run: 本轮运行记录（用于执行权校验与归档轮次元数据）
             state: 正常完成时的 Agent 状态快照；为 None 表示异常结束，保留原历史状态不更新
             error: 错误信息；有值时终态事件记为 chat_error，否则记为 done
             child_result: 子 Agent 成功完成时交给父任务的最终文本
+            interrupted: 使用运行记录里的中断快照，并写入停止终态
         返回:
             完成时间戳；若本轮已被结束则返回 None
         """
@@ -552,10 +561,22 @@ class SessionStore:
 
         # 事务回调：WATCH run 键、事件流、history 键，保证归档与清理原子完成
         async def archive(pipe):
-            # 执行权校验：触发器/轮次不匹配或已非 running，说明本轮已被别处结束，
-            # 直接跳过，避免重复归档把已完成的轮次再追加一遍
-            if not _matches(_parse_run(await pipe.get(_run_key(key))), run):
-                return None
+            current = _parse_run(await pipe.get(_run_key(key)))
+            if interrupted:
+                if (
+                    current is None
+                    or current.turn.id != run.turn.id
+                    or current.trigger.id != run.trigger.id
+                    or current.phase != "stopping"
+                    or not current.stop_requested
+                    or any(task.status == "queued" for task in current.delegate_tasks.values())
+                ):
+                    return None
+                snapshot = current.agent_state
+            else:
+                if not _matches(current, run) or current.stop_requested:
+                    return None
+                snapshot = state
             # 读取本轮（after 游标之后）产生的所有事件，用于归档与计算终态序号
             events = await self._turn_events(pipe, run)
             # 读取已归档的历史，chat_turns 会在其基础上追加本轮
@@ -563,17 +584,21 @@ class SessionStore:
             completed_at = datetime.now(timezone.utc)
             # 终态事件序号：本轮有事件则接在最后一条之后；没有事件则接在起始游标之后
             seq = int(events[-1].id) if events else run.after
-            # 终态事件：有错误记 chat_error（带 message），否则记 done
-            terminal = ChatEvent(
-                id=str(seq + 1), name="chat_error" if error else "done",
-                data={"message": error} if error else {},
-            )
+            if interrupted:
+                terminal = ChatEvent(
+                    id=str(seq + 1), name="done",
+                    data={"reason": "interrupted", "turn_id": run.turn.id},
+                )
+            else:
+                terminal = ChatEvent(
+                    id=str(seq + 1), name="chat_error" if error else "done",
+                    data={"message": error} if error else {},
+                )
             # 把本轮事件与终态拼成完整轮次，作为历史存档的一项
             turn = run.turn.model_copy(update={"events": [*events, terminal]})
-            # 归档状态：正常完成用新 state 覆盖（推进 Agent 状态供下一轮使用）；
-            # 异常结束 state 为 None，保留 stored 中已有的状态，避免把脏快照写进去
+            # 用可继续对话的快照推进 Agent 状态，缺少快照时沿用上一轮状态。
             archive_state = {
-                **(stored if state is None else state),
+                **(stored if snapshot is None else snapshot),
                 "session_id": key[1],
                 "chat_turns": [*stored.get("chat_turns", []), turn.model_dump(mode="json")],
                 "chat_updated_at": completed_at.isoformat(),
@@ -586,15 +611,18 @@ class SessionStore:
                 if parent is not None and parent.turn.id == link.turn_id:
                     task = parent.delegate_tasks.get(link.task_id)
                     if task is not None and task.session_id == key[1] and task.status == "queued":
-                        task.status = "failed" if error else "completed"
-                        task.result = None if error else child_result
-                        task.error = error
+                        failure = "诊断已停止。" if interrupted else error
+                        task.status = "failed" if failure else "completed"
+                        task.result = None if failure else child_result
+                        task.error = failure
                         parent.approval_routes = {
                             approval_id: task_id for approval_id, task_id in parent.approval_routes.items()
                             if task_id != link.task_id
                         }
-                        resume_parent = parent.phase == "waiting_tasks" and all(
-                            item.status != "queued" for item in parent.delegate_tasks.values()
+                        resume_parent = (
+                            not parent.stop_requested
+                            and parent.phase == "waiting_tasks"
+                            and all(item.status != "queued" for item in parent.delegate_tasks.values())
                         )
                         if resume_parent:
                             parent.phase = "queued"
@@ -688,11 +716,96 @@ class SessionStore:
 
             pipe.multi()
             pipe.set(_run_key(key), current.model_dump_json())
-            pipe.srem(_RUNNING, _member(key))
-            if not pending:
-                pipe.zadd(_DUE, {_member(key): datetime.now(timezone.utc).timestamp()})
+            if not current.stop_requested:
+                pipe.srem(_RUNNING, _member(key))
+                if not pending:
+                    pipe.zadd(_DUE, {_member(key): datetime.now(timezone.utc).timestamp()})
             return True
 
         return await self.redis.transaction(
             park_or_requeue, _run_key(key), value_from_callable=True,
         )
+
+    async def request_stop(self, key: SessionKey, turn_id: str) -> None:
+        history = history_key(key)
+
+        async def mark(pipe):
+            run = _parse_run(await pipe.get(_run_key(key)))
+            if run is None or run.turn.id != turn_id:
+                turns = _parse_history(await pipe.get(history)).get("chat_turns", [])
+                for turn in turns:
+                    events = turn.get("events", [])
+                    if (
+                            turn["id"] == turn_id
+                            and events
+                            and events[-1]["name"] == "done"
+                            and events[-1]["data"].get("reason") == "interrupted"
+                    ):
+                        return
+                raise ChatConflict("指定轮次已结束或已不是当前轮次。")
+
+            if run.scheduled is not None or run.delegate_parent is not None:
+                raise ChatConflict("请从手动诊断的主会话发起停止。")
+            if run.stop_requested:
+                return
+
+            targets = [run]
+            for task_id, task in run.delegate_tasks.items():
+                if task.status != "queued":
+                    continue
+
+                child_key = key[0], task.session_id
+                await pipe.watch(_run_key(child_key))
+                child = _parse_run(await pipe.get(_run_key(child_key)))
+                link = child.delegate_parent if child is not None else None
+                if link is None or (link.session_id, link.turn_id, link.task_id) != (
+                        key[1], turn_id, task_id,
+                ):
+                    task.status = "failed"
+                    task.error = "子任务运行记录已失效。"
+                    continue
+
+                targets.append(child)
+
+            pipe.multi()
+            for target in targets:
+                target.stop_requested = True
+                target_key = target.trigger.key
+                pipe.set(_run_key(target_key), target.model_dump_json())
+                pipe.zrem(_DUE, _member(target_key))
+                pipe.sadd(_RUNNING, _member(target_key))
+
+        await self.redis.transaction(mark, _run_key(key), history)
+
+    async def claim_interrupt(self, key: SessionKey) -> SessionRun | None:
+        async def claim(pipe):
+            run = _parse_run(await pipe.get(_run_key(key)))
+            if run is None or not run.stop_requested or run.phase == "stopping":
+                return None
+
+            run.trigger = self._trigger(key, run.turn.id, "interrupt")
+            run.phase = "running"
+            pipe.multi()
+            pipe.set(_run_key(key), run.model_dump_json())
+            return run
+
+        return await self.redis.transaction(claim, _run_key(key), value_from_callable=True)
+
+    async def stage_interrupted(self, run: SessionRun, state: dict | None) -> None:
+        key = run.trigger.key
+
+        async def stage(pipe):
+            current = _parse_run(await pipe.get(_run_key(key)))
+            if not _matches(current, run) or not current.stop_requested:
+                return
+
+            current.phase = "stopping"
+            current.agent_state = state
+            current.approval = None
+            current.external = None
+
+            pipe.multi()
+            pipe.set(_run_key(key), current.model_dump_json())
+            pipe.zrem(_DUE, _member(key))
+
+        await self.redis.transaction(stage, _run_key(key))

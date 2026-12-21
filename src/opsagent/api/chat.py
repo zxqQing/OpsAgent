@@ -8,7 +8,7 @@ from starlette.types import Send
 
 from src.opsagent.agent.operation import chat as chat_service
 from src.opsagent.runtime.steering import submit_steering
-from src.opsagent.schemas.chat import ChatAccepted, ChatConflict, ChatRequest, SteerAccepted, SteerRequest
+from src.opsagent.schemas.chat import ChatAccepted, ChatConflict, ChatRequest, SteerAccepted, SteerRequest, StopRequest
 
 router = APIRouter()
 
@@ -22,7 +22,7 @@ class SessionStream(StreamingResponse):
             await super().stream_response(send)
 
 
-@router.post("/chat/", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/chat/", status_code=status.HTTP_202_ACCEPTED, response_model_exclude_none=True)
 async def chat(request: Request, command: ChatRequest) -> ChatAccepted:
     try:
         return await request.app.state.chat_bus.submit(command)
@@ -62,3 +62,19 @@ async def steer(command: SteerRequest) -> SteerAccepted:
         ) from error
 
     return SteerAccepted(steering_id=steering_id)
+
+
+@router.post("/chat/sessions/{session_id}/stop", status_code=202)
+async def stop_chat(request: Request, session_id: str, command: StopRequest) -> dict:
+    bus = request.app.state.chat_bus
+    try:
+        await bus.store.request_stop(
+            (command.project_id, session_id), command.turn_id,
+        )
+    except ChatConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except RedisError as error:
+        raise HTTPException(status_code=503, detail="诊断存储暂不可用。") from error
+
+    bus.wake()
+    return {"turn_id": command.turn_id, "status": "accepted"}

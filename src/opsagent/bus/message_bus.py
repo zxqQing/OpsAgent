@@ -23,13 +23,15 @@ class MessageBus:
         key = request.project_id, request.session_id
         if isinstance(request.input, MessageInput):
             # 普通用户消息：进入会话 FIFO 队列，返回最新事件游标
-            after = await self.store.enqueue_message(key, request.input.text)
+            receipt = await self.store.enqueue_message(key, request.input.text, with_receipt=True)
+            accepted = ChatAccepted(after=receipt.after, turn_id=receipt.turn_id)
         else:
             # 审批结果、续跑等控制类输入：走独立的 resume 通道，不占用会话 FIFO
             after = await self.store.enqueue_resume(key, request.input)
+            accepted = ChatAccepted(after=after)
         # 入队成功后发出唤醒信号，仅作瞬时通知，丢失也不影响正确性
         self.wake()
-        return ChatAccepted(after=after)
+        return accepted
 
     async def submit_scheduled(
         self, key: SessionKey, *, fire_id: str, task_snapshot: str,

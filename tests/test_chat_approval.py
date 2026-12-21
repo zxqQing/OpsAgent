@@ -78,7 +78,9 @@ def chat_harness(monkeypatch, redis_backend):
     summaries = {}
 
     async def upsert(key, title, created_at, updated_at):
-        summary = summaries.setdefault(key, SessionSummary(session_id=key[1], title=title, updated_at=created_at))
+        summary = summaries.setdefault(key, SessionSummary(
+            project_id=key[0], session_id=key[1], title=title, updated_at=created_at,
+        ))
         summary.updated_at = max(summary.updated_at, updated_at)
 
     async def touch(key, updated_at):
@@ -86,10 +88,11 @@ def chat_harness(monkeypatch, redis_backend):
             summaries[key].updated_at = max(summaries[key].updated_at, updated_at)
 
     async def list_sessions(project_id):
-        return sorted(
-            (summary for key, summary in summaries.items() if key[0] == project_id),
+        items = sorted(
+            (summary for key, summary in summaries.items() if project_id is None or key[0] == project_id),
             key=lambda summary: (summary.updated_at, summary.session_id), reverse=True,
         )
+        return items[:5] if project_id is None else items
 
     monkeypatch.setattr(session_repository, "upsert_session", upsert)
     monkeypatch.setattr(session_repository, "touch_session", touch)
@@ -723,6 +726,23 @@ def test_session_history_uses_chat_turns_and_scopes_to_project(chat_client):
     detail = client.get("/sessions/stored", params=params).json()
     assert detail["title"] == "已保存会话"
     assert detail["turns"] == []
+
+
+def test_recent_sessions_include_distinct_projects_with_the_same_session_id(chat_client):
+    client, redis, _ = chat_client
+    for project, hour in [("project", 1), ("other", 2)]:
+        redis.set(history_key((project, "shared")), json.dumps({"chat_turns": [{
+            "id": "turn", "question": project, "created_at": f"2026-12-08T0{hour}:00:00Z", "events": [],
+        }]}))
+    assert asyncio.run(session_service.backfill_session_summaries()) == 2
+
+    recent = client.get("/sessions")
+    assert recent.status_code == 200
+    assert [(item["project_id"], item["session_id"]) for item in recent.json()] == [
+        ("other", "shared"), ("project", "shared"),
+    ]
+    scoped = client.get("/sessions", params={"project_id": "project"}).json()
+    assert [(item["project_id"], item["session_id"]) for item in scoped] == [("project", "shared")]
 
 
 @pytest.mark.asyncio

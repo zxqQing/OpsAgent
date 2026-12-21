@@ -44,6 +44,7 @@ class Dispatcher:
         self._running: dict[SessionKey, asyncio.Task[None]] = {}
         # 调度主循环的常驻任务句柄，供退出时取消
         self._loop: asyncio.Task[None] | None = None
+        self._interrupt_sent: set[asyncio.Task[None]] = set()
 
     async def __aenter__(self):
         """进入上下文时启动常驻调度循环"""
@@ -95,49 +96,64 @@ class Dispatcher:
         """
         store = self.bus.store
 
-        # ===== 第一步：中断恢复 =====
-        # running 集合记录"存储层认为正在执行"的会话。
-        # 若某个 key 在集合里、却不在本进程的 _running 映射中，说明它由上一个
-        # 进程实例认领，但进程退出时任务未正常结束（或状态写入不完整）。
-        # 这类轮次不会再有人推进，必须主动补写错误终态，否则会话会永久卡住。
+        # 先处理已登记的停止请求，并恢复上次进程遗留的运行轮次。
         for key in await store.running_sessions():
-            # 本进程正在执行的任务属于正常在跑，跳过
-            if key in self._running:
-                continue
-            # 重新读取 run：running_sessions() 返回后状态可能已被正常结束的流程清掉，
-            # 只有仍处于 running 的才需要补终态
             run = await store.get_run(key)
-            if run is not None and run.phase == "running":
-                # 以错误终态归档，前端收到 chat_error 后用户可重新发起诊断
+            if run is None:
+                continue
+
+            task = self._running.get(key)
+            if run.stop_requested:
+                if task is not None:
+                    if (
+                            run.phase == "running"
+                            and run.trigger.kind != "interrupt"
+                            and not task.done()
+                            and task not in self._interrupt_sent
+                    ):
+                        self._interrupt_sent.add(task)
+                        task.cancel()
+                    continue
+
+                if run.phase == "stopping":
+                    if any(child.status == "queued" for child in run.delegate_tasks.values()):
+                        continue
+
+                    await finish_turn(store, run, interrupted=True)
+                    self.bus.wake()
+                    continue
+
+                claimed = await store.claim_interrupt(key)
+                if claimed is not None:
+                    self._start_execution(claimed)
+            elif task is None and run.phase == "running":
                 await finish_turn(store, run, error="诊断执行中断，请重新发起诊断。")
 
-        # ===== 第二步：认领到期会话 =====
-        # due 有序集合的 score 是"最早可调度时间"：
-        #   - 新消息入队时写当前时间，立即可调度；
-        #   - 审批挂起时写审批过期时间，只有超时后才会在这里被扫到。
-        # due_sessions() 只返回 score <= 当前时间的 key，即真正到期、该被处理的会话。
+        # 认领到期的新消息、恢复请求和定时巡检。
         for key in await store.due_sessions():
-            # 本进程已有任务在跑，跳过以免重复拉起
             if key in self._running:
                 continue
-
-            # claim() 是原子认领：内部用 WATCH + MULTI 校验状态并把轮次置为 running。
-            # 返回 None 表示本次无需执行，常见原因：
-            #   - 会话不存在或已被其他流程处理；
-            #   - 已处于 running 阶段（重复调度）；
-            #   - 处于审批等待且审批尚未到期；
-            # 若审批刚过期，claim 内部会把触发器切换为 resume 后返回 run，继续执行。
             run = await store.claim(key)
             if run is not None:
-                # 先登记再启动：create_task 立即返回，任务要到下一个事件循环 tick 才真正运行，
-                # 提前写入 _running 可让后续扫描立刻看到该会话已在跑
-                self._running[key] = asyncio.create_task(self._execute(run))
+                self._start_execution(run)
+
+    def _start_execution(self, run: SessionRun) -> None:
+        key = run.trigger.key
+        task = asyncio.create_task(self._execute(run))
+        self._running[key] = task
+
+        def done(finished: asyncio.Task[None]) -> None:
+            self._interrupt_sent.discard(finished)
+            if self._running.get(key) is finished:
+                self._running.pop(key)
+            self.bus.wake()
+
+        task.add_done_callback(done)
 
     async def _execute(self, run: SessionRun) -> None:
         """执行单个会话的轮次，直到需要人工介入或结束。"""
         try:
             if run.scheduled is not None:
-                # 巡检轮次：共用执行链路，结束后按 fire_id 回写结果、关闭 fire
                 await run_scheduled_session(self.bus.store, run)
                 return
             await run_session(
@@ -147,12 +163,8 @@ class Dispatcher:
                 bus=self.bus,
             )
         except Exception:
-            # 异常时终态可能没写入成功，保留 claim 记录交给恢复扫描兜底
+            # 终态可能尚未写入，保留运行记录交给恢复扫描处理。
             logger.exception("诊断任务退出时未能写入终态")
-        finally:
-            # 无论成功失败都要释放会话占位，并唤醒调度器立即重新扫描
-            self._running.pop(run.trigger.key, None)
-            self.bus.wake()
 
 
 @asynccontextmanager
