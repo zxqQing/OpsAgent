@@ -47,21 +47,23 @@ async def touch_session(key: SessionKey, updated_at: datetime) -> None:
 
 def _summary(record: SessionRecord) -> SessionSummary:
     return SessionSummary(
+        project_id=record.project_id,
         session_id=record.id,
         title=record.title,
         updated_at=record.updated_at.replace(tzinfo=timezone.utc),
     )
 
 
-async def list_sessions(project_id: str) -> list[SessionSummary]:
+async def list_sessions(project_id: str | None) -> list[SessionSummary]:
+    statement = select(SessionRecord).order_by(SessionRecord.updated_at.desc(), SessionRecord.id.desc())
+    if project_id is None:
+        statement = statement.order_by(SessionRecord.project_id).limit(5)
+    else:
+        statement = statement.where(SessionRecord.project_id == project_id)
+
     def load() -> list[SessionSummary]:
         with Session(get_engine()) as db:
-            rows = db.scalars(
-                select(SessionRecord)
-                .where(SessionRecord.project_id == project_id)
-                .order_by(SessionRecord.updated_at.desc(), SessionRecord.id.desc())
-            )
-            return [_summary(record) for record in rows]
+            return [_summary(record) for record in db.scalars(statement)]
 
     return await asyncio.to_thread(load)
 

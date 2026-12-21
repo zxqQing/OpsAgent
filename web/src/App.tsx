@@ -1,7 +1,7 @@
 import { Button, Dropdown, Input, Modal, type MenuProps } from 'antd';
 import {
   ArrowUp, CalendarClock, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CornerDownRight, Ellipsis,
-  FileInput, FileText, Folder, FolderOpen, Layers, LoaderCircle, Menu, Plus, Settings, Shield, TriangleAlert, X,
+  FileInput, FileText, Folder, FolderOpen, Layers, LoaderCircle, Menu, Plus, Settings, Shield, Square, TriangleAlert, X,
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -12,24 +12,41 @@ import SchedulesPage from './SchedulesPage';
 import ProjectArchivePage from './ProjectArchivePage';
 import { getProjects, isDiscovering, type ArchiveProject } from './projects';
 import {
-  ChatError, answerAskUser, applyEvent, confirmTool, dismissApproval, expireApprovals, failReply, getSession, getSessionList,
-  restoreReply, steerChat, streamChat, subscribeChat, waitForApproval,
+  ChatError, answerAskUser, applyEvent, confirmTool, dismissApproval, expireApprovals, failReply, getRecentSessions, getSession, getSessionList,
+  restoreReply, steerChat, stopChat, streamChat, subscribeChat, waitForApproval,
   type ChatSession, type DataContent, type Reply, type ReplyStream, type SessionSummary, type ToolStep,
 } from './chat';
 
 type Session = { id: string; projectId: string; title: string; replies: Reply[] };
+type SessionList = 'project' | 'recent';
 type ApprovalReview = { toolKeys: ReadonlySet<string>; focus: () => void };
 const selectionKey = 'opsagent.session-selection';
+const recentSessionLimit = 5;
 
-function readSelection(): { projectId: string; sessionId?: string } {
+function sessionKey({ project_id, session_id }: ChatSession) {
+  return JSON.stringify([project_id, session_id]);
+}
+
+function mergeSessionSummaries(current: SessionSummary[], incoming: SessionSummary[]) {
+  const byKey = new Map(current.map((item) => [sessionKey(item), item]));
+  for (const item of incoming) {
+    const key = sessionKey(item);
+    const previous = byKey.get(key);
+    if (!previous || Date.parse(item.updated_at) >= Date.parse(previous.updated_at)) byKey.set(key, item);
+  }
+  return [...byKey.values()].sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at));
+}
+
+function readSelection(): { projectId: string; sessionId?: string; sessionList: SessionList } {
   try {
     const value = JSON.parse(localStorage.getItem(selectionKey) || '{}');
     return {
       projectId: typeof value.projectId === 'string' ? value.projectId : '',
       sessionId: typeof value.sessionId === 'string' ? value.sessionId : undefined,
+      sessionList: value.sessionList === 'recent' ? 'recent' : 'project',
     };
   } catch {
-    return { projectId: '' };
+    return { projectId: '', sessionList: 'project' };
   }
 }
 
@@ -41,7 +58,7 @@ const quickDiagnostics = [
 
 const toolStatus: Record<ToolStep['status'], string> = {
   queued: '等待执行', waiting: '待审核', awaiting_answer: '等待回答', allowed: '已允许', running: '执行中',
-  done: '已完成', denied: '已拒绝', failed: '执行未完成',
+  done: '已完成', denied: '已拒绝', failed: '执行未完成', interrupted: '已停止',
 };
 
 function formatInput(value: unknown) {
@@ -90,7 +107,7 @@ function Progress({ tools, live, collapseKey, review }: {
       {tools.map((tool) => {
         const completed = tool.status === 'done';
         const running = tool.status === 'running';
-        const blocked = tool.status === 'denied' || tool.status === 'failed';
+        const blocked = tool.status === 'denied' || tool.status === 'failed' || tool.status === 'interrupted';
         return <li key={tool.key} className={`timeline-step ${tool.status}`}>
           <span className="step-marker" aria-hidden="true">
             {completed ? <Check size={13} /> : running ? <LoaderCircle size={16} className="spin" /> : blocked ? <X size={13} /> : <Circle size={17} />}
@@ -172,6 +189,7 @@ function ReplyView({ reply, review }: { reply: Reply; review?: ApprovalReview })
         {previous.filter((block) => block.kind === 'steering').map(renderBlock)}
         {reply.blocks.slice(answerStart).map((block, index) => renderBlock(block, answerStart + index))}
         {reply.status === 'streaming' && <div className="reply-status" role="status"><LoaderCircle size={15} className="spin" />{reply.blocks.length ? '正在诊断' : '正在连接诊断服务'}</div>}
+        {reply.status === 'interrupted' && <p className="reply-status" role="status">本轮诊断已停止。</p>}
         {reply.status === 'done' && !reply.blocks.some((block) => block.kind !== 'text' || block.text) && <p className="reply-status">本轮诊断已结束。</p>}
         {reply.error && <div className="reply-error" role="alert">{reply.error}</div>}
       </div>
@@ -183,7 +201,9 @@ export default function App() {
   const [initial] = useState(readSelection);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
+  const [recentSummaries, setRecentSummaries] = useState<SessionSummary[]>([]);
   const [activeId, setActiveId] = useState(initial.sessionId);
+  const [activeList, setActiveList] = useState(initial.sessionList);
   const [projectId, setProjectId] = useState(initial.projectId);
   const [projects, setProjects] = useState<ArchiveProject[]>([]);
   const [projectListState, setProjectListState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -193,6 +213,8 @@ export default function App() {
   const [listLoading, setListLoading] = useState(Boolean(initial.projectId));
   const [listError, setListError] = useState(false);
   const [listRetry, setListRetry] = useState(0);
+  const [recentListState, setRecentListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [recentListRetry, setRecentListRetry] = useState(0);
   const [detailLoading, setDetailLoading] = useState(Boolean(initial.projectId && initial.sessionId));
   const [detailError, setDetailError] = useState<string>();
   const [projectInput, setProjectInput] = useState('');
@@ -204,7 +226,10 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [view, setView] = useState<'chat' | 'archive' | 'schedules'>('chat');
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string>();
   const running = useRef<AbortController | null>(null);
+  const stopRequest = useRef<AbortController | null>(null);
   const steeringRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const sessionListRequest = useRef<AbortController | null>(null);
@@ -215,7 +240,12 @@ export default function App() {
   const stickToEnd = useRef(true);
 
   const session = sessions.find((item) => item.id === activeId && item.projectId === projectId);
-  const selectedSummary = summaries.find((item) => item.session_id === activeId);
+  const isSelectedSession = (item: ChatSession) => item.project_id === projectId && item.session_id === activeId;
+  const projectSelection = summaries.find(isSelectedSession);
+  const recentSelection = recentSummaries.find(isSelectedSession);
+  const selectedSummary = projectSelection ?? recentSelection;
+  const projectSessions = !projectSelection && recentSelection ? [recentSelection, ...summaries] : summaries;
+  const recentSessions = !recentSelection && projectSelection ? [...recentSummaries, projectSelection] : recentSummaries;
   const latest = session?.replies.at(-1);
   const approvals = detailLoading || detailError || latest?.turnEnded ? undefined : latest?.approvals;
   const approval = approvals?.[0];
@@ -231,7 +261,10 @@ export default function App() {
   const steeringReplyId = busy && !latest?.turnEnded ? latest?.steeringReplyId : undefined;
   const steeringOutbox = latest?.pendingSupplements ?? [];
   const sendingText = latest?.turnEnded ? undefined : sendingSupplement;
-  const canSubmit = Boolean(!askPrompt && draft.trim() && !sendingSupplement && !detailLoading
+  const hasDraft = draft.trim().length > 0;
+  const showStop = busy && (!hasDraft || stopping);
+  const canStop = Boolean(busy && latest?.turnId && !latest.turnEnded && !stopping);
+  const canSubmit = Boolean(!stopping && !askPrompt && hasDraft && !sendingSupplement && !detailLoading
     && !(activeId && (!session || detailError)) && (busy ? steeringReplyId : !approval));
 
   useEffect(() => {
@@ -249,6 +282,8 @@ export default function App() {
       detailRequest.current?.abort();
       running.current?.abort();
       running.current = null;
+      stopRequest.current?.abort();
+      stopRequest.current = null;
       steeringRequest.current?.abort();
       steeringRequest.current = null;
     };
@@ -256,11 +291,11 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(selectionKey, JSON.stringify({ projectId, sessionId: activeId }));
+      localStorage.setItem(selectionKey, JSON.stringify({ projectId, sessionId: activeId, sessionList: activeList }));
     } catch {
       // The current page remains usable when browser storage is unavailable.
     }
-  }, [projectId, activeId]);
+  }, [projectId, activeId, activeList]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -293,11 +328,7 @@ export default function App() {
     setListError(false);
     void getSessionList(projectId, controller.signal).then((items) => {
       if (controller.signal.aborted) return;
-      setSummaries((current) => {
-        const ids = new Set(items.map((item) => item.session_id));
-        return [...current.filter((item) => !ids.has(item.session_id)), ...items]
-          .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at));
-      });
+      setSummaries((current) => mergeSessionSummaries(current, items));
     }).catch(() => {
       if (!controller.signal.aborted) setListError(true);
     }).finally(() => {
@@ -308,6 +339,20 @@ export default function App() {
       if (sessionListRequest.current === controller) sessionListRequest.current = null;
     };
   }, [projectId, listRetry]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setRecentListState('loading');
+    void getRecentSessions(controller.signal).then((items) => {
+      if (controller.signal.aborted) return;
+      setRecentSummaries((current) => mergeSessionSummaries(current, items).slice(0, recentSessionLimit));
+      setRecentListState('ready');
+    }).catch(() => {
+      if (!controller.signal.aborted) setRecentListState('error');
+    });
+    return () => controller.abort();
+  }, [recentListRetry]);
+
   useLayoutEffect(() => {
     if (view === 'chat' && stickToEnd.current && viewport.current) {
       viewport.current.scrollTop = activeId ? viewport.current.scrollHeight : 0;
@@ -334,6 +379,7 @@ export default function App() {
       );
       if (controller.signal.aborted) return;
       update((reply) => {
+        if (reply.status === 'interrupted') return reply;
         if (reply.finishReason && reply.finishReason !== 'completed') {
           const error = reply.finishReason === 'exceed_max_iters' ? '诊断达到步骤上限，已保留收到的内容。' : '诊断未完成，已保留收到的内容。';
           return failReply(reply, error);
@@ -346,8 +392,12 @@ export default function App() {
     } finally {
       if (running.current === controller) {
         running.current = null;
+        stopRequest.current?.abort();
+        stopRequest.current = null;
         confirmingApproval.current = undefined;
         setBusy(false);
+        setStopping(false);
+        setStopError(undefined);
       }
     }
   }
@@ -393,17 +443,23 @@ export default function App() {
     setSettingsOpen(true);
   }
 
-  function selectSession(id?: string) {
+  function selectSession(id?: string, project = projectId, list: SessionList = 'project') {
     setDrawerOpen(false);
-    if (id && id === activeId && (detailLoading || running.current)) return;
+    setActiveList(list);
+    if (id || project !== projectId) setProjectExpanded(true);
+    if (id && id === activeId && project === projectId && !detailError) return;
     detailRequest.current?.abort();
     detailRequest.current = null;
     running.current?.abort();
     running.current = null;
+    stopRequest.current?.abort();
+    stopRequest.current = null;
     steeringRequest.current?.abort();
     steeringRequest.current = null;
     confirmingApproval.current = undefined;
     setBusy(false);
+    setStopping(false);
+    setStopError(undefined);
     setDetailLoading(false);
     setDetailError(undefined);
     stickToEnd.current = true;
@@ -411,7 +467,15 @@ export default function App() {
     setDraft('');
     setSteeringError(undefined);
     setSendingSupplement(undefined);
-    if (id) void loadSession(projectId, id);
+    if (project !== projectId) {
+      sessionListRequest.current?.abort();
+      setSessions([]);
+      setSummaries([]);
+      setListError(false);
+      setListLoading(true);
+      setProjectId(project);
+    }
+    if (id) void loadSession(project, id);
   }
 
   function selectProject(id: string) {
@@ -421,14 +485,8 @@ export default function App() {
       setDrawerOpen(false);
       return;
     }
-    sessionListRequest.current?.abort();
-    selectSession();
+    selectSession(undefined, id);
     if (!projectId) setDraft(draft);
-    setSessions([]);
-    setSummaries([]);
-    setListError(false);
-    setListLoading(true);
-    setProjectId(id);
   }
 
   function saveProject(event: FormEvent) {
@@ -467,7 +525,7 @@ export default function App() {
   }
 
   function submit() {
-    if (!canSubmit || steeringRequest.current) return;
+    if (!canSubmit || steeringRequest.current || stopRequest.current) return;
     if (running.current || busy) {
       void submitSteering();
       return;
@@ -481,25 +539,45 @@ export default function App() {
     const reply: Reply = { id: crypto.randomUUID(), question, blocks: [], status: 'streaming' };
     const characters = Array.from(question.replace(/\s+/g, ' '));
     const title = characters.slice(0, 22).join('') + (characters.length > 22 ? '…' : '');
-    setSummaries((items) => [
-      { session_id: id, title: session?.title || title, updated_at: new Date().toISOString() },
-      ...items.filter((item) => item.session_id !== id),
-    ]);
+    const target = { project_id: currentProject, session_id: id };
+    const summary = { ...target, title: session?.title || title, updated_at: new Date().toISOString() };
+    setSummaries((items) => mergeSessionSummaries(items, [summary]));
+    setRecentSummaries((items) => mergeSessionSummaries(items, [summary]).slice(0, recentSessionLimit));
     setSessions((items) => session
-      ? items.map((item) => item.id === id ? { ...item, replies: [...item.replies, reply] } : item)
+      ? items.map((item) => item.id === id && item.projectId === currentProject
+        ? { ...item, replies: [...item.replies, reply] } : item)
       : [{ id, projectId: currentProject, title, replies: [reply] }, ...items]);
     stickToEnd.current = true;
     setActiveId(id);
     setDraft('');
     setSteeringError(undefined);
-    const target = { project_id: currentProject, session_id: id };
     void observe(target, reply.id, (onEvent, onApproval, signal) =>
-      streamChat(target, question, onEvent, onApproval, signal));
+      streamChat(target, question, onEvent, onApproval, signal, (turnId) => {
+        updateReply(target, reply.id, (current) => ({ ...current, turnId }));
+      }));
+  }
+
+  async function stop() {
+    if (!canStop || !session || !latest?.turnId || !running.current || stopRequest.current) return;
+    const controller = new AbortController();
+    stopRequest.current = controller;
+    setStopping(true);
+    setStopError(undefined);
+    try {
+      await stopChat({ project_id: session.projectId, session_id: session.id }, latest.turnId, controller.signal);
+    } catch (error) {
+      if (stopRequest.current === controller) {
+        stopRequest.current = null;
+        setStopping(false);
+        setStopError(error instanceof Error ? error.message : '停止请求失败，请重试。');
+      }
+    }
   }
 
   async function confirm(confirmed: boolean) {
     const controller = running.current;
-    if (!session || !latest || !approval || !controller || approval.submitting || confirmingApproval.current === approval.id) return;
+    if (!session || !latest || !approval || !controller || stopRequest.current
+      || approval.submitting || confirmingApproval.current === approval.id) return;
     const target = { project_id: session.projectId, session_id: session.id };
     confirmingApproval.current = approval.id;
 
@@ -544,12 +622,12 @@ export default function App() {
     style: { maxHeight: 'min(360px, 55dvh)', maxWidth: 'min(360px, 90vw)', overflow: 'auto' },
   };
 
-  function renderSession(item: SessionSummary) {
-    const active = view === 'chat' && item.session_id === activeId;
-    return <button key={item.session_id} type="button" className={`session${active ? ' active' : ''}`}
+  function renderSession(item: SessionSummary, list: SessionList) {
+    const active = view === 'chat' && list === activeList && isSelectedSession(item);
+    return <button key={sessionKey(item)} type="button" className={`session${active ? ' active' : ''}`}
       aria-current={active ? 'true' : undefined} onClick={() => {
         setView('chat');
-        selectSession(item.session_id);
+        selectSession(item.session_id, item.project_id, list);
       }} title={item.title}>
       {item.title}
     </button>;
@@ -597,9 +675,10 @@ export default function App() {
           </div>
           {projectRows.map(({ project_id, name }) => {
             const selected = project_id === currentProject;
+            const highlight = selected && !activeId;
             return <div key={project_id}>
-              <div className={`project-row${selected ? ' is-current' : ''}`}>
-                <button className="project-row-name" type="button" aria-current={selected ? 'true' : undefined}
+              <div className={`project-row${highlight ? ' is-current' : ''}`}>
+                <button className="project-row-name" type="button" aria-current={highlight ? 'true' : undefined}
                   title={name} onClick={() => { setView('chat'); selectProject(project_id); }}>
                   {selected && projectExpanded ? <FolderOpen size={18} /> : <Folder size={18} />}
                   <span>{name}</span>
@@ -610,7 +689,12 @@ export default function App() {
                   {projectExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
                 </button>}
               </div>
-              {selected && projectExpanded && summaries.map(renderSession)}
+              {selected && projectExpanded && <>
+                {projectSessions.map((item) => renderSession(item, 'project'))}
+                {listLoading && <p role="status">正在加载项目会话…</p>}
+                {listError && <p role="alert">项目会话加载失败。<button className="text-button" type="button"
+                  onClick={() => setListRetry((attempt) => attempt + 1)}>重试</button></p>}
+              </>}
             </div>;
           })}
           {projectListState === 'loading' && <p role="status">正在加载项目…</p>}
@@ -620,11 +704,11 @@ export default function App() {
         </section>
         <section className="recent" aria-labelledby="recent-heading">
           <div className="sidebar-section-heading"><h2 id="recent-heading">最近聊天</h2></div>
-          {summaries.slice(0, 5).map(renderSession)}
-          {listLoading && <p role="status">正在加载会话…</p>}
-          {listError && <p role="alert">会话加载失败。<button className="text-button" type="button"
-            onClick={() => setListRetry((attempt) => attempt + 1)}>重试</button></p>}
-          {!summaries.length && !listLoading && !listError && <p>{currentProject ? '暂无会话' : '选择项目后查看会话。'}</p>}
+          {recentSessions.map((item) => renderSession(item, 'recent'))}
+          {recentListState === 'loading' && <p role="status">正在加载会话…</p>}
+          {recentListState === 'error' && <p role="alert">会话加载失败。<button className="text-button" type="button"
+            onClick={() => setRecentListRetry((attempt) => attempt + 1)}>重试</button></p>}
+          {!recentSessions.length && recentListState === 'ready' && <p>暂无会话</p>}
         </section>
       </div>
       <div className="sidebar-foot"><button type="button" className="nav-item" title="设置" aria-label="设置" onClick={openSettings}><Settings size={22} /><span className="rail-label">设置</span></button></div>
@@ -725,12 +809,12 @@ export default function App() {
           <footer className="composer-panel-footer">
             {approval.error && <p className="composer-panel-error" role="alert">{approval.error}</p>}
             {approval.submitting && <p className="approval-status" role="status">正在提交审核决定…</p>}
-            <Button autoInsertSpace={false} disabled={approval.submitting || !busy} onClick={() => void confirm(false)}>拒绝</Button>
-            <Button type="primary" disabled={approval.submitting || !busy}
+            <Button autoInsertSpace={false} disabled={approval.submitting || !busy || stopping} onClick={() => void confirm(false)}>拒绝</Button>
+            <Button type="primary" disabled={approval.submitting || !busy || stopping}
               onClick={() => void confirm(true)}>允许执行</Button>
           </footer>
         </section>}
-        {askPrompt && session && <AskUserPanel key={askPrompt.id} prompt={askPrompt} onAnswer={(answers) => {
+        {askPrompt && session && <AskUserPanel key={askPrompt.id} prompt={askPrompt} disabled={stopping} onAnswer={(answers) => {
           const controller = running.current;
           if (!controller) return Promise.reject(new Error('诊断连接已断开，请重新打开当前会话后提交。'));
           return answerAskUser({ project_id: session.projectId, session_id: session.id }, askPrompt.id, answers, controller.signal);
@@ -753,12 +837,22 @@ export default function App() {
                   <Folder size={16} /><span>{projectLabel || '选择项目'}</span><ChevronDown size={14} />
                 </button>
               </Dropdown>
-              <button className="send" type="submit" aria-label={busy ? '发送补充信息' : '发送诊断消息'} disabled={!canSubmit}>
-                <ArrowUp size={23} aria-hidden="true" />
-              </button>
+              {showStop ? (
+                <button className="send" type="button" onClick={() => void stop()} disabled={!canStop}
+                  aria-label={stopping ? '正在停止诊断' : '停止本轮诊断'} title="停止本轮诊断">
+                  {stopping ? <LoaderCircle size={20} className="spin" aria-hidden="true" />
+                    : <Square size={17} fill="currentColor" aria-hidden="true" />}
+                </button>
+              ) : (
+                <button className="send" type="submit" aria-label={busy ? '发送补充信息' : '发送诊断消息'} disabled={!canSubmit}>
+                  <ArrowUp size={23} aria-hidden="true" />
+                </button>
+              )}
             </div>
           </div>
           {steeringError && <p className="steering-error" role="alert">{steeringError}</p>}
+          {stopping && <p className="reply-status" role="status">正在停止本轮诊断…</p>}
+          {stopError && <p className="steering-error" role="alert">{stopError}</p>}
         </form>
         </div>
       </div>

@@ -6,7 +6,7 @@ from redis.asyncio import Redis
 
 from src.opsagent.config.redis import get_redis_client
 from src.opsagent.repositories import session_repository
-from src.opsagent.schemas.session import ChatTurn, SessionDetail, SessionSummary
+from src.opsagent.schemas.session import ChatTurn, SessionDetail, SessionKey, SessionSummary
 from src.opsagent.session.runtime_store import HISTORY_PREFIX, SessionStore, history_key
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def session_title(question: str) -> str:
     return (title[:22] + "…" if len(title) > 22 else title) or "诊断会话"
 
 
-def _session_summary(session_id: str, state: dict, active: ChatTurn | None) -> SessionSummary:
+def _session_summary(key: SessionKey, state: dict, active: ChatTurn | None) -> SessionSummary:
     history = state.get("chat_turns")
     if history:
         title = history[0]["question"]
@@ -43,7 +43,8 @@ def _session_summary(session_id: str, state: dict, active: ChatTurn | None) -> S
         title = active.question if active is not None else ""
         updated_at = _message_time(None)
     return SessionSummary(
-        session_id=session_id,
+        project_id=key[0],
+        session_id=key[1],
         title=session_title(title),
         updated_at=active.created_at if active is not None else updated_at,
     )
@@ -61,22 +62,23 @@ async def backfill_session_summaries() -> int:
         history = state.get("chat_turns", [])
         if not history:
             continue
-        summary = _session_summary(session_id, state, None)
+        key = (project_id, session_id)
+        summary = _session_summary(key, state, None)
         created_at = _message_time(history[0]["created_at"])
-        await session_repository.upsert_session((project_id, session_id), summary.title, created_at, summary.updated_at)
+        await session_repository.upsert_session(key, summary.title, created_at, summary.updated_at)
         count += 1
     return count
 
 
-async def get_session_list(project_id: str) -> list[SessionSummary]:
-    return await session_repository.list_sessions(project_id.strip())
+async def get_session_list(project_id: str | None) -> list[SessionSummary]:
+    return await session_repository.list_sessions(project_id.strip() if project_id is not None else None)
 
 
 async def get_session(project_id: str, session_id: str) -> SessionDetail | None:
     key = (project_id.strip(), session_id.strip())
     state, active, after = await get_session_store().detail(key)
     if state or active is not None:
-        summary = _session_summary(key[1], state, active)
+        summary = _session_summary(key, state, active)
     else:
         summary = await session_repository.get_session_summary(key)
         if summary is None:

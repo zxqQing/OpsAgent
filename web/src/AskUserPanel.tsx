@@ -6,15 +6,17 @@ type Answer = { selected: string | null; other: string };
 const empty: Answer = { selected: null, other: '' };
 const answered = (answer: Answer | undefined) => Boolean(answer && (answer.selected !== null || answer.other.trim()));
 
-export default function AskUserPanel({ prompt, onAnswer }: {
+export default function AskUserPanel({ prompt, onAnswer, disabled = false }: {
   prompt: AskPrompt;
   onAnswer: (answers: ExternalAnswerGroup[]) => Promise<void>;
+  disabled?: boolean;
 }) {
   const panelId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const [index, setIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<number, Answer>>({});
   const [submitting, setSubmitting] = useState(false);
+  const locked = disabled || submitting;
   const [error, setError] = useState<string>();
   const total = prompt.questions.length;
   const isLast = index === total - 1;
@@ -31,7 +33,7 @@ export default function AskUserPanel({ prompt, onAnswer }: {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!isLast || !answered(answer) || submitting) return;
+    if (!isLast || !answered(answer) || locked) return;
     const missing = prompt.questions.findIndex((_, position) => !answered(answers[position]));
     if (missing >= 0) {
       setIndex(missing);
@@ -64,11 +66,11 @@ export default function AskUserPanel({ prompt, onAnswer }: {
     <header className="composer-panel-header">
       <h2 id={`${panelId}-title`}><MessageCircleQuestion size={17} aria-hidden="true" />询问用户</h2>
       {total > 1 && <span className="ask-nav">
-        <button type="button" aria-label="上一题" disabled={index === 0 || submitting} onClick={() => { setIndex(index - 1); setError(undefined); }}>
+        <button type="button" aria-label="上一题" disabled={index === 0 || locked} onClick={() => { setIndex(index - 1); setError(undefined); }}>
           <ChevronLeft size={15} aria-hidden="true" />
         </button>
         <span aria-label={`第 ${index + 1} 题，共 ${total} 题`}>{index + 1} / {total}</span>
-        <button type="button" aria-label="下一题" disabled={isLast || submitting} onClick={() => { setIndex(index + 1); setError(undefined); }}>
+        <button type="button" aria-label="下一题" disabled={isLast || locked} onClick={() => { setIndex(index + 1); setError(undefined); }}>
           <ChevronRight size={15} aria-hidden="true" />
         </button>
       </span>}
@@ -76,7 +78,7 @@ export default function AskUserPanel({ prompt, onAnswer }: {
     <div className="composer-panel-body ask-body" key={index}>
       <h3 id={`${panelId}-question`} ref={heading} tabIndex={-1}>{question.question}</h3>
       {question.context && <p className="ask-context">{question.context}</p>}
-      <fieldset className="ask-options" disabled={submitting} aria-labelledby={`${panelId}-question`}>
+      <fieldset className="ask-options" disabled={locked} aria-labelledby={`${panelId}-question`}>
         {question.options.map((option) => <label className="ask-option" key={option.label}>
           <input name={`${panelId}-choice`} type="radio" checked={answer.selected === option.label}
             onChange={() => {
@@ -98,7 +100,7 @@ export default function AskUserPanel({ prompt, onAnswer }: {
     </div>
     {(error || isLast) && <footer className="composer-panel-footer">
       {error && <p className="composer-panel-error" role="alert">{error}</p>}
-      {isLast && <button className="ask-submit" type="submit" disabled={!answered(answer) || submitting}>
+      {isLast && <button className="ask-submit" type="submit" disabled={!answered(answer) || locked}>
         {submitting ? <><LoaderCircle className="spin" size={16} aria-hidden="true" />提交中</> : '提交回答'}
       </button>}
     </footer>}

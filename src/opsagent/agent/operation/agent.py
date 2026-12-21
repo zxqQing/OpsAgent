@@ -22,7 +22,9 @@ from agentscope.state import AgentState
 from agentscope.tool import Bash, Edit, Read, Toolkit, Write, ToolBase, AskUser, PowerShell, Glob, Grep
 
 from src.opsagent.agent.operation.approval_agent import approval_tool_call
-from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt, SCHEDULED_SYSTEM_PROMPT
+from src.opsagent.memory.memory_service import build_experience_summaries
+from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt, SCHEDULED_SYSTEM_PROMPT, \
+    DELEGATE_DIAGNOSIS_SYSTEM_PROMPT
 from src.opsagent.repositories import project_repository
 from src.opsagent.runtime.steering import agent_session_id
 from src.opsagent.schemas.profile import StoredProjectProfile
@@ -30,6 +32,8 @@ from src.opsagent.schemas.project import Project
 from src.opsagent.tools.delegate_agent_tools import DelegateTaskTool, DelegateTaskMiddleware, DelegateInboxMiddleware
 from src.opsagent.tools.environment import Environment
 from src.opsagent.tools.inspection_tools import ReadProjectLogs, GetContainerStatus
+from src.opsagent.tools.memory_tools import GetTroubleshootingExperience
+from src.opsagent.tools.redaction import redact
 
 # 单个工具调用的 AI 初审超时时间，超时视为未通过并转人工。
 AI_APPROVAL_TIMEOUT_SECONDS = 15
@@ -85,7 +89,9 @@ async def load_agent(
         state.permission_context = PermissionContext(mode=PermissionMode.DEFAULT)
     key = project_id, session_id
     state.session_id = agent_session_id(key)
-    return _build_agent(state, project, steering=steering, inbox_bus=inbox_bus,delegate_tool=delegate_tool,delegate_inbox=delegate_inbox)
+
+    experience_summaries = await build_experience_summaries(project.id)
+    return _build_agent(state, project, steering=steering, inbox_bus=inbox_bus,delegate_tool=delegate_tool,delegate_inbox=delegate_inbox,experience_summaries = experience_summaries)
 
 
 def _build_agent(
@@ -96,8 +102,11 @@ def _build_agent(
     inbox_bus: AgentMessageBus | None = None,
     delegate_tool :DelegateTaskTool| None = None,
     delegate_inbox: DelegateInboxMiddleware | None = None,
+    experience_summaries: list[dict[str, str | None]] | None = None,
 ) -> Agent:
     tools: list[ToolBase] = [Bash(),PowerShell(), Read(), Write(), Edit(),Glob(),Grep(),AskUser()]
+    if project is not None:
+        tools.append(GetTroubleshootingExperience(project.id))
     middlewares: list[MiddlewareBase] = [SteeringMiddleware(steering)]
     if delegate_tool is not None:
         tools.append(delegate_tool)
@@ -106,12 +115,20 @@ def _build_agent(
         middlewares.append(InboxMiddleware(message_bus=inbox_bus))
     if delegate_inbox is not None:
         middlewares.append(delegate_inbox)
+    system_prompt = build_diagnosis_system_prompt(project)
+    if experience_summaries:
+        system_prompt += (
+            "\n\n## 项目历史排障经验\n"
+            "<排查经验记忆>\n"
+            + json.dumps(experience_summaries, ensure_ascii=False)
+            + "\n</排查经验记忆>"
+        )
     # 返回新的 Agent 实例，状态从 Redis 恢复。
     return Agent(
         # Agent 名称，仅用于标识。
         name="Agent",
         # 诊断系统提示词，项目档案作为背景注入。
-        system_prompt=build_diagnosis_system_prompt(project),
+        system_prompt=system_prompt,
         # 模型客户端，配置全部来自环境变量。
         model=OpenAIChatModel(
             # 模型凭据，同样来自环境变量，避免写死在代码里。
@@ -198,7 +215,10 @@ async def load_delegate_agent(
     project = await project_repository.get_by_id(project_id)
     if project is None:
         raise ValueError("项目不存在")
-
+    project_json = json.dumps(
+        redact(project.model_dump(mode="json", exclude_none=True)),
+        ensure_ascii=False,
+    )
     internal_session_id = agent_session_id((project_id, session_id))
     state = (
         AgentState.model_validate(saved_state)
@@ -220,7 +240,7 @@ async def load_delegate_agent(
         # Agent 名称，仅用于标识。
         name=name,
         # 诊断系统提示词，项目档案作为背景注入。
-        system_prompt=build_diagnosis_system_prompt(project),
+        system_prompt=DELEGATE_DIAGNOSIS_SYSTEM_PROMPT+"<project>"+project_json+"<project>",
         # 模型客户端，配置全部来自环境变量。
         model=OpenAIChatModel(
             # 模型凭据，同样来自环境变量，避免写死在代码里。

@@ -57,6 +57,7 @@ class ChatRequest(_SessionRequest):
 
 class ChatAccepted(BaseModel):
     after: int
+    turn_id: str | None = None
 
 
 class ChatConflict(Exception):
@@ -70,3 +71,9 @@ class SteerRequest(_SessionRequest):
 
 class SteerAccepted(BaseModel):
     steering_id: str
+
+class StopRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    project_id: str = Field(min_length=1, max_length=36)
+    turn_id: str = Field(min_length=1, max_length=128)

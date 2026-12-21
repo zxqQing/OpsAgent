@@ -43,7 +43,8 @@ button svg { flex: none; }
 .schedule-nav[aria-current="page"] { background: var(--accent-soft); }
 .schedule-nav[aria-current="page"] svg { color: var(--accent-hover); }
 .project-archive { margin-bottom: 14px; }
-.sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-color: var(--scrollbar) transparent; }
+.sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+.sidebar-scroll::-webkit-scrollbar { display: none; }
 .project-section, .recent { padding: 10px 0 14px; border-top: 1px solid var(--line); }
 .sidebar-section-heading { display: flex; align-items: center; justify-content: space-between; min-height: 35px; padding-inline: 7px; }
 .sidebar-section-heading h2 { margin: 0; font-size: clamp(17px, 1.25vw, 21px); font-weight: 400; }
