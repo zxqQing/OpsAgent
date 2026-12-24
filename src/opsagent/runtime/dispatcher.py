@@ -103,8 +103,12 @@ class Dispatcher:
                 continue
 
             task = self._running.get(key)
+            # 停止请求只在这里落地：HTTP 侧仅写标记，真正的取消与收尾都由调度器完成，
+            # 这样挂起中（无 Task）和运行中（有 Task）两种情况走同一条收敛路径。
             if run.stop_requested:
                 if task is not None:
+                    # 运行中：取消协程，由 run_session 的 CancelledError 分支保存停稳快照。
+                    # _interrupt_sent 防止重复取消打断中断流程里的事件写入。
                     if (
                             run.phase == "running"
                             and run.trigger.kind != "interrupt"
@@ -116,6 +120,8 @@ class Dispatcher:
                     continue
 
                 if run.phase == "stopping":
+                    # 已停稳，但子任务未结清不能归档，否则父任务表会留下悬空记录。
+                    # 注意：这里没有超时兜底，子任务若永久卡在 queued，父轮次会一直停在 stopping。
                     if any(child.status == "queued" for child in run.delegate_tasks.values()):
                         continue
 
@@ -123,10 +129,14 @@ class Dispatcher:
                     self.bus.wake()
                     continue
 
+                # 挂起中（等审批/等外部回答/等子任务）没有 Task，补一个中断轮次来收尾：
+                # 它会重建 Agent、平掉 SDK 未结算的工具调用，再把阶段推进到 stopping。
                 claimed = await store.claim_interrupt(key)
                 if claimed is not None:
                     self._start_execution(claimed)
             elif task is None and run.phase == "running":
+                # 有 running 标记但本进程没有对应 Task：多为进程重启遗留，
+                # 直接写失败终态释放会话，避免它永久占位。
                 await finish_turn(store, run, error="诊断执行中断，请重新发起诊断。")
 
         # 认领到期的新消息、恢复请求和定时巡检。
