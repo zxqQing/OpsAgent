@@ -563,6 +563,9 @@ class SessionStore:
         async def archive(pipe):
             current = _parse_run(await pipe.get(_run_key(key)))
             if interrupted:
+                # 中断归档的就绪条件比正常结束严格：执行权必须仍是本次中断、
+                # 已推进到 stopping、且没有未结算的子任务。
+                # 任一不满足就放弃提交，留给下一轮扫描重试，避免提前归档丢状态。
                 if (
                     current is None
                     or current.turn.id != run.turn.id
@@ -572,6 +575,7 @@ class SessionStore:
                     or any(task.status == "queued" for task in current.delegate_tasks.values())
                 ):
                     return None
+                # 用 stage 时保存的快照，保证归档上下文与最后一轮中断事件一致
                 snapshot = current.agent_state
             else:
                 if not _matches(current, run) or current.stop_requested:
@@ -585,6 +589,7 @@ class SessionStore:
             # 终态事件序号：本轮有事件则接在最后一条之后；没有事件则接在起始游标之后
             seq = int(events[-1].id) if events else run.after
             if interrupted:
+                # 停止不是错误：用 done + reason 标记，前端据此收起执行态而不是报错
                 terminal = ChatEvent(
                     id=str(seq + 1), name="done",
                     data={"reason": "interrupted", "turn_id": run.turn.id},
@@ -744,11 +749,14 @@ class SessionStore:
                         return
                 raise ChatConflict("指定轮次已结束或已不是当前轮次。")
 
+            # 定时巡检无人值守，子 Agent 由父会话统一收敛，都不接受单独停止，
+            # 否则中断链路会绕过父任务的结算逻辑。
             if run.scheduled is not None or run.delegate_parent is not None:
                 raise ChatConflict("请从手动诊断的主会话发起停止。")
             if run.stop_requested:
                 return
 
+            # 级联收集仍在排队的子任务：它们各自有独立的 run，需要在同一事务里一起标记
             targets = [run]
             for task_id, task in run.delegate_tasks.items():
                 if task.status != "queued":
@@ -758,6 +766,8 @@ class SessionStore:
                 await pipe.watch(_run_key(child_key))
                 child = _parse_run(await pipe.get(_run_key(child_key)))
                 link = child.delegate_parent if child is not None else None
+                # 归属校验失败说明子 run 已被别的轮次复用或清理，
+                # 直接标记失败，避免父任务永远等一个不会结算的子任务。
                 if link is None or (link.session_id, link.turn_id, link.task_id) != (
                         key[1], turn_id, task_id,
                 ):
@@ -767,6 +777,8 @@ class SessionStore:
 
                 targets.append(child)
 
+            # 只写停止意图，不在这里取消协程：取消动作由调度器统一执行，
+            # 避免 HTTP 请求线程与任务取消产生竞态。
             pipe.multi()
             for target in targets:
                 target.stop_requested = True
@@ -780,9 +792,11 @@ class SessionStore:
     async def claim_interrupt(self, key: SessionKey) -> SessionRun | None:
         async def claim(pipe):
             run = _parse_run(await pipe.get(_run_key(key)))
+            # 未请求停止、已进入 stopping、或已被其他扫描认领的中断都不重复处理
             if run is None or not run.stop_requested or run.phase == "stopping":
                 return None
 
+            # 换新 trigger.id 即作废旧执行权，防止被取消的旧任务回写状态
             run.trigger = self._trigger(key, run.turn.id, "interrupt")
             run.phase = "running"
             pipe.multi()
@@ -796,9 +810,11 @@ class SessionStore:
 
         async def stage(pipe):
             current = _parse_run(await pipe.get(_run_key(key)))
+            # 执行权已变化或停止请求被撤销时放弃写入，避免覆盖后来者的状态
             if not _matches(current, run) or not current.stop_requested:
                 return
 
+            # stopping 表示"已停稳、等子任务结清"，终态由调度器后续统一归档
             current.phase = "stopping"
             current.agent_state = state
             current.approval = None
