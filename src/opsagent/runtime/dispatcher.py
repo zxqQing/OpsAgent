@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from src.opsagent.agent.operation.chat import finish_turn, run_session
 from src.opsagent.bus.message_bus import MessageBus
+from src.opsagent.memory.memory_service import drain_reflections
 from src.opsagent.schedule.dispatcher import ScheduleDispatcher
 from src.opsagent.schedule.inspection import run_scheduled_session
 from src.opsagent.schedule.notification_dispatcher import notification_lifespan
@@ -190,6 +191,7 @@ async def chat_lifespan(app: FastAPI):
         app.state.chat_bus = bus
         app.state.sdk_bus = sdk_bus
 
+        stack.push_async_callback(drain_reflections, SHUTDOWN_TIMEOUT_SECONDS)
         await stack.enter_async_context(notification_lifespan())
         await stack.enter_async_context(
             Dispatcher(bus, inbox_bus=sdk_bus),

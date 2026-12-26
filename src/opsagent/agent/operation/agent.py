@@ -20,9 +20,10 @@ from agentscope.model import OpenAIChatModel
 from agentscope.permission import PermissionContext, PermissionMode
 from agentscope.state import AgentState
 from agentscope.tool import Bash, Edit, Read, Toolkit, Write, ToolBase, AskUser, PowerShell, Glob, Grep
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.opsagent.agent.operation.approval_agent import approval_tool_call
-from src.opsagent.memory.memory_service import build_experience_summaries
+from src.opsagent.memory.memory_service import  get_global_memory
 from src.opsagent.prompt.SystemPrompt import build_diagnosis_system_prompt, SCHEDULED_SYSTEM_PROMPT, \
     DELEGATE_DIAGNOSIS_SYSTEM_PROMPT
 from src.opsagent.repositories import project_repository
@@ -32,8 +33,8 @@ from src.opsagent.schemas.project import Project
 from src.opsagent.tools.delegate_agent_tools import DelegateTaskTool, DelegateTaskMiddleware, DelegateInboxMiddleware
 from src.opsagent.tools.environment import Environment
 from src.opsagent.tools.inspection_tools import ReadProjectLogs, GetContainerStatus
-from src.opsagent.tools.memory_tools import GetTroubleshootingExperience
-from src.opsagent.tools.redaction import redact
+from src.opsagent.tools.memory_tools import GetMemory, load_memory_index
+from src.opsagent.tools.windows_job_backend import WindowsJobBackend
 
 # 单个工具调用的 AI 初审超时时间，超时视为未通过并转人工。
 AI_APPROVAL_TIMEOUT_SECONDS = 15
@@ -90,8 +91,23 @@ async def load_agent(
     key = project_id, session_id
     state.session_id = agent_session_id(key)
 
-    experience_summaries = await build_experience_summaries(project.id)
-    return _build_agent(state, project, steering=steering, inbox_bus=inbox_bus,delegate_tool=delegate_tool,delegate_inbox=delegate_inbox,experience_summaries = experience_summaries)
+    try:
+        global_memory_prompt = await asyncio.to_thread(get_global_memory)
+    except (SQLAlchemyError, RuntimeError) as error:
+        logging.getLogger(__name__).warning("加载全局记忆失败（%s）", type(error).__name__)
+        global_memory_prompt = ""
+
+    try:
+        memory_index = await asyncio.to_thread(load_memory_index, project.id, include_trigger_condition=True)
+    except (SQLAlchemyError, RuntimeError) as error:
+        logging.getLogger(__name__).warning("加载诊断记忆索引失败（%s）", type(error).__name__)
+        memory_index = ""
+
+    return _build_agent(
+        state, project, steering=steering, inbox_bus=inbox_bus,
+        delegate_tool=delegate_tool, delegate_inbox=delegate_inbox, memory_index=memory_index,
+        global_memory_prompt=global_memory_prompt,
+    )
 
 
 def _build_agent(
@@ -102,11 +118,12 @@ def _build_agent(
     inbox_bus: AgentMessageBus | None = None,
     delegate_tool :DelegateTaskTool| None = None,
     delegate_inbox: DelegateInboxMiddleware | None = None,
-    experience_summaries: list[dict[str, str | None]] | None = None,
+    memory_index: str = "",
+    global_memory_prompt: str = "",
 ) -> Agent:
-    tools: list[ToolBase] = [Bash(),PowerShell(), Read(), Write(), Edit(),Glob(),Grep(),AskUser()]
+    tools: list[ToolBase] = [Bash(backend=WindowsJobBackend()),PowerShell(), Read(), Write(), Edit(),Glob(),Grep(),AskUser()]
     if project is not None:
-        tools.append(GetTroubleshootingExperience(project.id))
+        tools.append(GetMemory(project.id))
     middlewares: list[MiddlewareBase] = [SteeringMiddleware(steering)]
     if delegate_tool is not None:
         tools.append(delegate_tool)
@@ -115,20 +132,12 @@ def _build_agent(
         middlewares.append(InboxMiddleware(message_bus=inbox_bus))
     if delegate_inbox is not None:
         middlewares.append(delegate_inbox)
-    system_prompt = build_diagnosis_system_prompt(project)
-    if experience_summaries:
-        system_prompt += (
-            "\n\n## 项目历史排障经验\n"
-            "<排查经验记忆>\n"
-            + json.dumps(experience_summaries, ensure_ascii=False)
-            + "\n</排查经验记忆>"
-        )
     # 返回新的 Agent 实例，状态从 Redis 恢复。
     return Agent(
         # Agent 名称，仅用于标识。
         name="Agent",
         # 诊断系统提示词，项目档案作为背景注入。
-        system_prompt=system_prompt,
+        system_prompt=global_memory_prompt + build_diagnosis_system_prompt(project) + memory_index,
         # 模型客户端，配置全部来自环境变量。
         model=OpenAIChatModel(
             # 模型凭据，同样来自环境变量，避免写死在代码里。
@@ -215,10 +224,6 @@ async def load_delegate_agent(
     project = await project_repository.get_by_id(project_id)
     if project is None:
         raise ValueError("项目不存在")
-    project_json = json.dumps(
-        redact(project.model_dump(mode="json", exclude_none=True)),
-        ensure_ascii=False,
-    )
     internal_session_id = agent_session_id((project_id, session_id))
     state = (
         AgentState.model_validate(saved_state)
@@ -235,12 +240,12 @@ async def load_delegate_agent(
             legacy_reply.name = name
     else:
         state.permission_context = PermissionContext(mode=PermissionMode.DEFAULT)
-    tools: list[ToolBase] = [Bash(), PowerShell(), Read(), Write(), Edit(), Glob(), Grep()]
+    tools: list[ToolBase] = [Bash(backend=WindowsJobBackend()), PowerShell(), Read(), Write(), Edit(), Glob(), Grep()]
     return Agent(
         # Agent 名称，仅用于标识。
         name=name,
         # 诊断系统提示词，项目档案作为背景注入。
-        system_prompt=DELEGATE_DIAGNOSIS_SYSTEM_PROMPT+"<project>"+project_json+"<project>",
+        system_prompt=build_diagnosis_system_prompt(project, system_prompt=DELEGATE_DIAGNOSIS_SYSTEM_PROMPT),
         # 模型客户端，配置全部来自环境变量。
         model=OpenAIChatModel(
             # 模型凭据，同样来自环境变量，避免写死在代码里。

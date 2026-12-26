@@ -1,218 +1,191 @@
-"""更新排查事件，提炼诊断方法和有证据依据的修复经验。"""
-
 import asyncio
 import json
 import logging
-import re
 from datetime import datetime
+from html import escape
+from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
-from src.opsagent.agent.operation.reflection_agent import EXPERIENCE_PROMPT, INCIDENT_PROMPT, reflect_structured
+from agentscope.message import UserMsg
+from pydantic import BaseModel, ConfigDict
+
+from src.opsagent.agent.operation.reflect_agent import load_reflect_agent
+from src.opsagent.config.redis import get_redis_client
 from src.opsagent.memory.trajectory import build_trajectory
-from src.opsagent.repositories import incident_repository, memory_repository
-from src.opsagent.schemas.memory import (
-    ExperienceDraft, ExperienceSignal, IncidentDraft, IncidentReflection, ReflectedExperience, TroubleshootingIncident,
-)
-from src.opsagent.schemas.session import ChatTurn
-from src.opsagent.session import session_service
+from src.opsagent.repositories import memory_repository
+from src.opsagent.schemas.memory import GlobalMemoryDecision, MemoryDraft, ReflectionResult
+from src.opsagent.schemas.session import ChatTurn, SessionKey
+from src.opsagent.session.session_service import load_session_state
 from src.opsagent.tools.redaction import redact
 
 logger = logging.getLogger(__name__)
-_session_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
-_key_pattern = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
+_reflection_tasks: set[asyncio.Task[None]] = set()
+_session_locks: WeakValueDictionary[SessionKey, asyncio.Lock] = WeakValueDictionary()
 
 
-async def build_experience_summaries(project_id: str) -> list[dict[str, str | None]]:
-    """组装当前项目经验摘要，保留诊断 Agent 查询详情所需的 ID。"""
-    return redact(await memory_repository.list_active_summaries(project_id))
+def get_global_memory() -> str:
+    """读取全局记忆正文并组装主诊断 Agent 的提示词前缀。"""
+    contents = memory_repository.list_global_memory_contents()
+    if not contents:
+        return ""
+
+    preference_text = escape(redact(contents.get("preference", "")), quote=False)
+    tool_text = escape(redact(contents.get("tool", "")), quote=False)
+    return f"<用户偏好>\n{preference_text}\n</用户偏好>\n<工具>\n{tool_text}\n</工具>\n\n"
 
 
-def _incident_payload(incident: TroubleshootingIncident) -> dict:
-    fields = (
-        "id", "title", "status", "scope_type", "scope_key", "anomaly_key", "summary", "findings",
-        "hypotheses", "failed_attempts", "next_steps", "root_cause", "solution",
-    )
-    return {name: getattr(incident, name) for name in fields}
+def schedule_reflection(project_id: str, session_id: str, turn_id: str) -> None:
+    """后台反思已归档的轮次，同一会话按投递顺序执行。"""
+    lock = _session_locks.setdefault((project_id, session_id), asyncio.Lock())
+
+    async def run() -> None:
+        async with lock:
+            try:
+                await reflect_memory(project_id, session_id, turn_id)
+            except Exception:
+                logger.exception("记忆反思失败 project_id=%s session_id=%s turn_id=%s", project_id, session_id, turn_id)
+
+    task = asyncio.create_task(run())
+    _reflection_tasks.add(task)
+    task.add_done_callback(_reflection_tasks.discard)
 
 
-def _incident_candidate(incident: TroubleshootingIncident) -> dict:
-    evidence = {item["ref"]: item["summary"] for item in incident.evidence or [] if item["type"] == "tool_result"}
-    signals = list((incident.experience_signals or {}).values())
-    root_cause = next((item for item in reversed(signals) if item["kind"] == "root_cause"), None)
-    refs = dict.fromkeys([*(root_cause["evidence_refs"] if root_cause else []), *list(evidence)[-8:]])
-    return _incident_payload(incident) | {
-        "tool_evidence": [{"ref": ref, "summary": redact(evidence[ref])[:600]} for ref in refs if ref in evidence],
-    }
+async def drain_reflections(timeout: float) -> None:
+    """关闭 Redis 前等待进程内的反思任务收尾，超时后取消。"""
+    if not _reflection_tasks:
+        return
+    _, pending = await asyncio.wait(tuple(_reflection_tasks), timeout=timeout)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
-def _pending_signal(
-    turn: ChatTurn, signal: ExperienceSignal | None, current: dict, previous: dict,
-    *, solution: str | None, saved_signals: dict,
-) -> dict | None:
-    if not signal:
-        return None
-    refs = list(dict.fromkeys(signal.evidence_refs))
-    is_fix_candidate = signal.kind == "fix_candidate"
-    available = previous | current if is_fix_candidate else current
-    if any(ref not in available or available[ref]["type"] != "tool_result" for ref in refs):
-        return None
-    if is_fix_candidate:
-        if not solution:
-            return None
-        plan = " ".join(solution.casefold().split())
-        if any(
-            item["kind"] == "fix_candidate" and " ".join(item["conclusion"].casefold().split()) == plan
-            for item in saved_signals.values()
-        ):
-            return None
-    else:
-        old_text = {" ".join(item["summary"].casefold().split()) for item in previous.values()}
-        if all(" ".join(current[ref]["summary"].casefold().split()) in old_text for ref in refs):
-            return None
-    return {
-        "kind": signal.kind, "conclusion": redact(solution if is_fix_candidate else signal.conclusion),
-        "evidence_refs": refs,
-        "observed_at": turn.created_at.isoformat(), "processed": False,
-    }
+class PendingIssueSummary(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
 
-
-def _resolve_experience_evidence(
-    evidence_refs: list[str], sources: dict[str, dict[str, str]], signal_refs: list[str],
-) -> list[dict[str, str]]:
-    refs = list(dict.fromkeys(evidence_refs))
-    if any(ref not in sources for ref in refs):
-        raise ValueError("经验引用了不在候选范围内的证据")
-    if not set(refs).intersection(signal_refs):
-        raise ValueError("经验缺少本次信号的证据")
-    return [redact(sources[ref]) for ref in refs]
-
-
-async def _extract_experience(incident: TroubleshootingIncident, signal: dict) -> str | None:
-    project_id, scope_type, scope_key = incident.project_id, incident.scope_type, incident.scope_key
-    if not (scope_type and scope_key and incident.anomaly_key):
-        return None
-
-    # 4.1 同作用域先拿锁，再读取候选，避免两个会话同时为同一种方法新建经验。
-    async with memory_repository.lock_experience_scope(project_id, scope_type, scope_key):
-        candidates = {item.id: item for item in await memory_repository.find_candidates(
-            project_id, scope_type, scope_key, anomaly_key=incident.anomaly_key,
-        )}
-        # 4.2 把信号证据与近期证据交给经验 Agent，优先复用匹配的经验。
-        evidence = {item["ref"]: item for item in incident.evidence or [] if item["type"] == "tool_result"}
-        refs = dict.fromkeys([*signal["evidence_refs"], *list(evidence)[-24:]])
-        sources = {ref: evidence[ref] for ref in refs}
-        result = await reflect_structured(EXPERIENCE_PROMPT, {
-            "incident": _incident_payload(incident),
-            "signal": {key: signal[key] for key in ("kind", "conclusion", "evidence_refs")},
-            "evidence": list(sources.values()),
-            "existing_experiences": [
-                {field: getattr(item, field) for field in (
-                    "id", "anomaly_key", "procedure_key", "title", "steps", "status", "trigger_condition",
-                )}
-                for item in candidates.values()
-            ],
-        }, ReflectedExperience)
-        if result.action == "skip":
-            return None
-        if result.draft is None:
-            raise ValueError("经验 Agent 缺少经验草稿")
-
-        # 5.1 校验证据引用，从已归档的工具结果组装入库证据。
-        selected_evidence = _resolve_experience_evidence(
-            result.draft.evidence_refs, sources, signal["evidence_refs"],
-        )
-
-        # 5.2 匹配时沿用库里的两个 key，新方法沿用事件 anomaly_key 并检查 procedure_key。
-        anomaly_key = incident.anomaly_key
-        if result.action == "match":
-            matched = candidates.get(result.experience_id or "")
-            if matched is None:
-                raise ValueError("经验 Agent 返回了无效的候选 ID")
-            procedure_key, anomaly_key = matched.procedure_key, matched.anomaly_key or anomaly_key
-        else:
-            procedure_key = (result.procedure_key or "").lower()
-            if not _key_pattern.fullmatch(procedure_key):
-                raise ValueError("经验 Agent 返回了无效的方法标识")
-            if await memory_repository.procedure_exists(project_id, scope_type, scope_key, procedure_key):
-                logger.info("新排障经验的方法标识已存在 incident_id=%s", incident.id)
-                return None
-
-        # 5.3 证据支持并通过核对的经验标记为 active，其余候选为 pending。
-        draft = ExperienceDraft.model_validate(redact(result.draft.model_dump(exclude={"evidence_refs"})) | {
-            "scope_type": scope_type, "scope_key": scope_key,
-            "anomaly_key": anomaly_key, "evidence": selected_evidence,
-        })
-        verified = result.verified and signal["kind"] != "fix_candidate"
-        saved = await memory_repository.upsert_experience(
-            project_id, procedure_key, draft,
-            verified_at=datetime.fromisoformat(signal["observed_at"]) if verified else None,
-        )
-        return saved.anomaly_key
+    summary: str
+    memory_id: str | None = None
 
 
 async def reflect_memory(project_id: str, session_id: str, turn_id: str) -> None:
-    # 1. 同会话按顺序归档和总结，重复执行时读取已保存的事件。
-    async with _session_locks.setdefault((project_id, session_id), asyncio.Lock()):
-        incident = await incident_repository.get_for_turn(project_id, session_id, turn_id)
-        if incident is None:
-            # 1.1 从 Redis 读取本轮，提取问题、工具结果和答复。
-            history = await session_service.load_session_state(project_id, session_id) or {}
-            archived = next((turn for turn in history.get("chat_turns", []) if turn["id"] == turn_id), None)
-            if archived is None:
-                logger.warning("排查总结找不到轮次归档 project_id=%s session_id=%s turn_id=%s",
-                               project_id, session_id, turn_id)
-                return
-            turn = ChatTurn.model_validate(archived)
-            if not turn.events or turn.events[-1].name != "done":
-                return
-            trajectory, sources = build_trajectory(turn)
+    reflection_input = await build_reflection_input(project_id, session_id, turn_id)
+    if reflection_input is None:
+        return
 
-            # 2. 查本会话的累计事件，并给出本项目已有的异常标识。
-            # 2.1 Agent 判断新建或续查，同时给出可能值得提炼的经验信号。
-            candidates = {item.id: item for item in await incident_repository.list_session(project_id, session_id)}
-            anomalies = await incident_repository.list_anomalies(project_id)
-            keys = [key for key in anomalies if _key_pattern.fullmatch(key)]
-            decision = await reflect_structured(
-                INCIDENT_PROMPT + "\n项目已有的异常标识\n" + json.dumps(keys),
-                {"trajectory": trajectory, "incidents": [_incident_candidate(item) for item in candidates.values()],
-                 "anomaly_examples": anomalies},
-                IncidentReflection,
-            )
-            if decision.action in ("skip", "defer"):
-                return
-            previous = candidates.get(decision.incident_id or "") if decision.action == "update" else None
-            if decision.draft is None or (decision.action == "update" and previous is None):
-                raise ValueError("事件 Agent 缺少摘要或引用了无效的事件")
+    versions = await memory_repository.list_global_memory_versions()
+    result = await _generate_reflection(project_id, reflection_input)
+    print(f"本轮总结结果decisions={result.decisions}, global_decisions={len(result.global_decisions)}")
 
-            # 3. 保存累计事件，新信号和事件在同一个事务中提交。
-            # 3.1 已识别的异常沿用原 key，新事件可复用项目 key 或建议新 key。
-            draft = IncidentDraft.model_validate(redact(decision.draft.model_dump()))
-            key = draft.anomaly_key.lower() if draft.anomaly_key else ""
-            anomaly_key = (previous.anomaly_key if previous else None) or (
-                key if _key_pattern.fullmatch(key) else None
-            )
-            draft = draft.model_copy(update={"anomaly_key": anomaly_key})
-            # 3.2 候选修复可以复用已有诊断证据，其余信号要求本轮的新工具证据。
-            old = {item["ref"]: item for item in (previous.evidence or [])} if previous else {}
-            if any(ref not in sources for ref in draft.evidence_refs):
-                raise ValueError("事件 Agent 引用了无法定位的证据")
-            current = {ref: sources[ref] for ref in draft.evidence_refs}
-            signal = _pending_signal(
-                turn, decision.experience_signal, current, old,
-                solution=draft.solution, saved_signals=(previous.experience_signals or {}) if previous else {},
-            )
-            incident = await incident_repository.save_turn(
-                project_id, session_id, turn_id, draft, list((old | current).values()), previous, signal,
-            )
+    async def write_global() -> None:
+        try:
+            await apply_global_decisions(session_id, result.global_decisions, versions)
+        except memory_repository.GlobalMemoryConflict:
+            # 重新读取当前索引和正文，只重试全局写入，不重复应用项目决策。
+            latest_versions = await memory_repository.list_global_memory_versions()
+            latest_result = await _generate_reflection(project_id, reflection_input)
+            await apply_global_decisions(session_id, latest_result.global_decisions, latest_versions)
 
-        # 4. 仅处理本轮的新信号。无信号、证据重复或已处理时直接结束。
-        signal = (incident.experience_signals or {}).get(turn_id)
-        if not signal or signal["processed"]:
-            return
-        # 5. 提炼经验，校验证据后按候选 ID 去重入库。
-        anomaly_key = await _extract_experience(incident, signal)
-        # 6. 成功写入或明确跳过后标记已处理。异常会保留信号供同轮重试。
-        await incident_repository.complete_signal(incident, turn_id, anomaly_key)
+    outcomes = await asyncio.gather(
+        apply_reflection_result(project_id, session_id, turn_id, result),
+        write_global(),
+        return_exceptions=True,
+    )
+    errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    if errors:
+        raise BaseExceptionGroup("应用记忆反思结果失败", errors)
 
 
+async def _generate_reflection(project_id: str, reflection_input: str) -> ReflectionResult:
+    agent = await asyncio.to_thread(load_reflect_agent, project_id)
+    async with agent.model.client:
+        reply = await agent.reply(
+            UserMsg(name="user", content=reflection_input), structured_schema=ReflectionResult,
+        )
+    return ReflectionResult.model_validate(reply.structured_output)
+
+
+async def apply_global_decisions(
+    session_id: str, decisions: list[GlobalMemoryDecision], versions: dict[str, datetime],
+) -> None:
+    """直接写入跨项目记忆，无需更新 Redis 暂存。"""
+    if not decisions:
+        return
+    redacted = [GlobalMemoryDecision.model_validate(redact(decision.model_dump())) for decision in decisions]
+    await memory_repository.save_global_memories(session_id, redacted, versions)
+
+
+async def apply_reflection_result(
+    project_id: str, session_id: str, turn_id: str, result: ReflectionResult,
+) -> None:
+    """应用反思决策，并在长期记忆写入成功后更新对应暂存。"""
+    if not result.decisions:
+        return
+
+    redis = get_redis_client()
+    pending_key = f"memory:pending:{project_id}:{session_id}"
+    for index, decision in enumerate(result.decisions):
+        if decision.action == "skip" and decision.pending_action == "keep":
+            continue
+
+        identity = json.dumps((project_id, session_id, turn_id, decision.issue_id or index))
+        issue_id = decision.issue_id or str(uuid5(NAMESPACE_URL, f"opsagent:issue:{identity}"))
+        raw = await redis.hget(pending_key, issue_id)
+        previous = PendingIssueSummary.model_validate_json(raw) if raw is not None else None
+        linked_id = previous.memory_id if previous is not None else None
+        if linked_id is not None and decision.memory_id not in (None, linked_id):
+            raise ValueError("输出的 memory_id 与当前暂存问题关联的记忆不一致")
+        memory_id = decision.memory_id or linked_id
+
+        if decision.draft is not None:
+            draft = MemoryDraft.model_validate(redact(decision.draft.model_dump()))
+            if decision.action == "create":
+                memory_id = await memory_repository.create_project_memory(
+                    project_id, session_id, draft, linked_id=linked_id,
+                    new_id=str(uuid5(NAMESPACE_URL, f"opsagent:memory:{identity}")),
+                )
+            elif memory_id is not None:
+                await memory_repository.update_project_memory(project_id, memory_id, draft)
+        elif decision.pending_action == "save" and memory_id and memory_id != linked_id:
+            await memory_repository.require_project_memory(project_id, memory_id)
+
+        if decision.pending_action == "save":
+            pending = PendingIssueSummary(summary=redact(decision.pending_summary), memory_id=memory_id)
+            await redis.hset(pending_key, issue_id, pending.model_dump_json())
+        elif decision.pending_action == "clear":
+            await redis.hdel(pending_key, issue_id)
+
+
+async def build_reflection_input(project_id: str, session_id: str, turn_id: str) -> str | None:
+    """组装本轮轨迹与会话暂存问题。"""
+    # 1. 组装本轮反思输入（本轮对话、Redis 暂存摘要）。
+    redis = get_redis_client()
+    state = await load_session_state(project_id, session_id, redis=redis) or {}
+    archived = next((item for item in state.get("chat_turns", []) if item["id"] == turn_id), None)
+    if archived is None:
+        return None
+
+    turn = ChatTurn.model_validate(archived)
+    if not turn.events:
+        return None
+    terminal = turn.events[-1]
+    if terminal.name != "done" or terminal.data.get("reason") == "interrupted":
+        return None
+
+    # Hash 的字段名是 issue_id，字段值是包含 summary、memory_id 的 JSON 对象。
+    pending = await redis.hgetall(f"memory:pending:{project_id}:{session_id}")
+    pending_issues = []
+    for issue_id, raw in pending.items():
+        issue = PendingIssueSummary.model_validate_json(raw)
+        pending_issues.append({
+            "issue_id": issue_id,
+            "summary": redact(issue.summary),
+            "memory_id": issue.memory_id,
+        })
+
+    trajectory_text = json.dumps(build_trajectory(turn), ensure_ascii=False, indent=2)
+    pending_text = json.dumps(pending_issues, ensure_ascii=False, indent=2)
+    return (
+        f"<本轮会话>\n{trajectory_text}\n</本轮会话>\n"
+        f"<之前摘要>\n{pending_text}\n</之前摘要>"
+    )
 
