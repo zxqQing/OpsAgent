@@ -20,7 +20,7 @@ from src.opsagent.agent.operation.agent import (
     ApprovalRequest, ExternalRequest, agent_loop, load_agent, load_delegate_agent,
 )
 from src.opsagent.bus.message_bus import MessageBus
-from src.opsagent.memory import memory_service
+from src.opsagent.memory.memory_service import schedule_reflection
 from src.opsagent.repositories import session_repository
 from src.opsagent.runtime.steering import release_steering_queue, get_steering_queue, find_steering_queue
 from src.opsagent.schemas.session import ApprovalRecord, SessionRun, ExternalRecord, ExternalAnswer
@@ -35,20 +35,6 @@ APPROVAL_TIMEOUT_SECONDS = 300
 EXTERNAL_TIMEOUT_SECONDS = 300
 HEARTBEAT_SECONDS = 15
 
-_memory_tasks: set[asyncio.Task[None]] = set()
-
-
-async def _reflect_memory(project_id: str, session_id: str, turn_id: str) -> None:
-    try:
-        await memory_service.reflect_memory(project_id, session_id, turn_id)
-    except Exception:
-        logger.exception(
-            "排查经验总结失败 project_id=%s session_id=%s turn_id=%s",
-            project_id,
-            session_id,
-            turn_id,
-        )
-
 
 async def finish_turn(
     store: SessionStore,
@@ -60,7 +46,6 @@ async def finish_turn(
     interrupted: bool = False,
 ) -> None:
     key = run.trigger.key
-    project_id, session_id = key
     turn_id = run.turn.id
     steering = find_steering_queue(key, turn_id)
     lock = steering.lifecycle_lock if steering is not None else nullcontext()
@@ -75,13 +60,8 @@ async def finish_turn(
     if completed_at is None:
         return
 
-    # 三个 ID 足够定位已经归档的轮次。
-    # 主轮次成功归档后，在锁外启动后台任务。
-    if not interrupted and error is None and run.delegate_parent is None:
-        # 这是进程内任务。需要重启后继续执行时，改用持久化队列。
-        task = asyncio.create_task(_reflect_memory(project_id, session_id, turn_id))
-        _memory_tasks.add(task)
-        task.add_done_callback(_memory_tasks.discard)
+    if error is None and not interrupted and run.delegate_parent is None and run.scheduled is None:
+        schedule_reflection(*key, turn_id)
 
     try:
         if interrupted and run.delegate_parent is None:
@@ -387,9 +367,11 @@ async def run_session(
         await finish_turn(store, run, error=error)
         return
 
+    stage = "准备输入"
     try:
         state, input_event = await _prepare_input(store, run)
         resume = trigger.kind != "message"
+        stage = "初始化"
         if run.delegate_parent is not None:
             # 子 Agent 使用受限工具集，缺少追问队列和再次委派的能力。
             if run.agent_name is None:
@@ -410,19 +392,28 @@ async def run_session(
             await _stage_sdk_interrupt(store, run, agent)
             return
 
+        stage = "执行"
         result = await _pump_events(store, run, agent, input_event)
+        stage = "保存结果"
         await _settle_run(store, run, agent, result)
     except asyncio.CancelledError:
         # 用户停止由当前流程处理。进程退出等其他取消要继续传给调用方。
         if not await _stage_if_requested(store, run, agent):
             raise
-    except Exception:
-        logger.exception("项目诊断执行失败")
+    except Exception as exc:
+        parent = run.delegate_parent
+        logger.exception(
+            "项目诊断失败 stage=%s project_id=%s session_id=%s turn_id=%s task_id=%s",
+            stage, *trigger.key, run.turn.id, parent.task_id if parent is not None else None,
+        )
         if trigger.kind == "interrupt":
             # SDK 恢复失败时也要推进到 stopping，让调度器能够完成归档。
             await store.stage_interrupted(run, None)
         elif not await _stage_if_requested(store, run, agent):
-            await finish_turn(store, run, error="项目诊断失败")
+            error = "项目诊断失败"
+            if parent is not None:
+                error = f"子任务{stage}失败（{type(exc).__name__}）"
+            await finish_turn(store, run, error=error)
 
 
 def _sse(event: str, data: dict) -> str:

@@ -1,4 +1,4 @@
-"""读取当前项目的历史排障经验。"""
+"""供 Agent 按 ID 读取长期记忆的只读工具。"""
 
 import json
 import logging
@@ -15,16 +15,24 @@ from src.opsagent.tools.redaction import redact
 logger = logging.getLogger(__name__)
 
 
-class _ExperienceInput(BaseModel):
+def load_memory_index(project_id: str, *, include_trigger_condition: bool = False) -> str:
+    summaries = memory_repository.list_memory_summaries(
+        project_id, include_trigger_condition=include_trigger_condition,
+    )
+    index_text = json.dumps(redact(summaries), ensure_ascii=False).replace("<", "\\u003c")
+    return f"\n\n<记忆摘要索引>\n{index_text}\n</记忆摘要索引>"
+
+
+class _GetMemoryInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    experience_id: str = Field(min_length=1, max_length=36, description="项目历史排障经验摘要中的 experience_id。")
+    id: str = Field(min_length=1, max_length=36, description="记忆摘要中的 ID。")
 
 
-class GetTroubleshootingExperience(ToolBase):
-    name = "get_troubleshooting_experience"
-    description = "按经验摘要中的 experience_id 读取当前项目的排查步骤、无效尝试和脱敏证据。历史经验仅供参考。"
-    input_schema = _ExperienceInput.model_json_schema()
+class GetMemory(ToolBase):
+    name = "get_memory"
+    description = "使用摘要索引中的 ID 读取一条当前项目可访问的记忆正文。正文仅供参考。"
+    input_schema = _GetMemoryInput.model_json_schema()
     is_read_only = True
     is_concurrency_safe = True
 
@@ -33,39 +41,28 @@ class GetTroubleshootingExperience(ToolBase):
         self._project_id = project_id
 
     async def check_permissions(self, tool_input: dict, context: PermissionContext) -> PermissionDecision:
-        return PermissionDecision(behavior=PermissionBehavior.ALLOW, message="允许读取当前项目的排障经验。")
+        return PermissionDecision(behavior=PermissionBehavior.ALLOW, message="读取可访问的记忆正文")
 
     async def call(self, **tool_input) -> ToolChunk:
         try:
-            request = _ExperienceInput.model_validate(tool_input)
+            request = _GetMemoryInput.model_validate(tool_input)
         except ValidationError:
-            return self._result({"error": "请传入摘要中的 experience_id。"}, success=False)
+            return self._error("请传入摘要索引中的记忆 ID。")
 
         try:
-            experience = await memory_repository.get_active_experience(self._project_id, request.experience_id)
+            memory = await memory_repository.get_visible_memory(self._project_id, request.id)
         except (SQLAlchemyError, RuntimeError):
-            logger.exception("读取排障经验失败")
-            return self._result({"error": "暂时无法读取排障经验。"}, success=False)
-        if experience is None:
-            return self._result({"error": "当前项目没有这条可读取的排障经验。"}, success=False)
-
-        return self._result(redact({
-            "experience_id": experience.id,
-            "title": experience.title,
-            "scope_type": experience.scope_type,
-            "scope_key": experience.scope_key,
-            "anomaly_key": experience.anomaly_key,
-            "trigger_condition": experience.trigger_condition,
-            "steps": experience.steps,
-            "failed_attempts": experience.failed_attempts or [],
-            "evidence": [{"type": item["type"], "summary": item["summary"]} for item in experience.evidence or []],
-            "last_verified_at": experience.last_verified_at.isoformat() if experience.last_verified_at else None,
-        }))
-
-    @staticmethod
-    def _result(payload: dict, *, success: bool = True) -> ToolChunk:
+            logger.warning("读取记忆正文失败 project_id=%s", self._project_id, exc_info=True)
+            return self._error("暂时无法读取记忆正文。")
+        if memory is None:
+            return self._error("找不到该记忆，或当前项目无权访问。")
+        print(f"召回记忆{memory}")
         return ToolChunk(
-            content=[TextBlock(text=json.dumps(payload, ensure_ascii=False))],
-            state=ToolResultState.SUCCESS if success else ToolResultState.ERROR,
+            content=[TextBlock(text=json.dumps(redact(memory), ensure_ascii=False))],
+            state=ToolResultState.SUCCESS,
             metadata={"source": "historical_experience"},
         )
+
+    @staticmethod
+    def _error(message: str) -> ToolChunk:
+        return ToolChunk(content=[TextBlock(text=message)], state=ToolResultState.ERROR)

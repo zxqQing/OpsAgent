@@ -98,7 +98,13 @@ def chat_harness(monkeypatch, redis_backend):
     monkeypatch.setattr(session_repository, "touch_session", touch)
     monkeypatch.setattr(session_repository, "list_sessions", list_sessions)
     monkeypatch.setattr(session_repository, "get_session_summary", AsyncMock(side_effect=summaries.get))
-    monkeypatch.setattr(operation.project_repository, "get_by_id", AsyncMock(return_value=SimpleNamespace(profile=None)))
+    monkeypatch.setattr(
+        operation.project_repository, "get_by_id",
+        AsyncMock(return_value=SimpleNamespace(id=SESSION["project_id"], profile=None)),
+    )
+    monkeypatch.setattr(operation, "global_memory", lambda: "")
+    monkeypatch.setattr(operation, "load_memory_index", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(chat_service, "schedule_reflection", lambda *_args: None)
     monkeypatch.setattr(operation, "approval_tool_call", AsyncMock(return_value=False))
     executed = []
 
@@ -145,7 +151,10 @@ def chat_harness(monkeypatch, redis_backend):
         executed.append("read-log" if service == "search" else "read-other-log")
         return "测试日志"
 
-    def build_agent(state, _profile, *, steering, inbox_bus=None, delegate_tool=None, delegate_inbox=None):
+    def build_agent(
+        state, _profile, *, steering, inbox_bus=None, delegate_tool=None, delegate_inbox=None, memory_index="",
+        global_memory_prompt="",
+    ):
         middlewares = [SteeringMiddleware(steering)]
         if delegate_inbox is not None:
             middlewares.append(delegate_inbox)
@@ -398,7 +407,9 @@ async def test_child_approval_received_and_submitted_on_parent_session(redis_bac
     assert resumed.agent_state == parked_child.agent_state
 
 
-@pytest.mark.parametrize("finish_timing", ["before_park", "after_park", "approval_timeout", "ask_before_final"])
+@pytest.mark.parametrize("finish_timing", [
+    "before_park", "after_park", "approval_timeout", "ask_before_final", "init_failure",
+])
 @pytest.mark.asyncio
 async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_backend, finish_timing):
     store = session_service.get_session_store()
@@ -449,8 +460,11 @@ async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_bac
     monkeypatch.setenv("ZHIPU_API_KEY", "fixture")
     monkeypatch.setattr(operation, "OpenAIChatModel", lambda **kwargs: FixtureModel())
     monkeypatch.setattr(operation.project_repository, "get_by_id", AsyncMock(
-        return_value=SimpleNamespace(environment_type="LOCAL", profile=None),
+        return_value=SimpleNamespace(id=SESSION["project_id"], environment_type="LOCAL", profile=None),
     ))
+    monkeypatch.setattr(operation, "get_global_memory", lambda: "")
+    monkeypatch.setattr(operation, "load_memory_index", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(chat_service, "schedule_reflection", lambda *_args: None)
     monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
     monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
 
@@ -460,6 +474,7 @@ async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_bac
     events = await store.read_events(parent_key, 0, 100)
     assert {"TEXT_BLOCK_DELTA", "REPLY_END", "done"}.isdisjoint(event.name for event in events)
 
+    expected_error = None
     if finish_timing == "approval_timeout":
         monkeypatch.setattr(chat_service, "APPROVAL_TIMEOUT_SECONDS", 0)
         call = ToolCallBlock(id="child-call", name="ReadLog", input="{}")
@@ -467,6 +482,14 @@ async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_bac
             store, child, {}, operation.ApprovalRequest("child-reply", [call], [False]),
         )
         await chat_service.run_session(store, await store.claim(child_key), bus=bus)
+        expected_error = "工具审批已超时"
+    elif finish_timing == "init_failure":
+        with monkeypatch.context() as scoped:
+            scoped.setattr(operation.project_repository, "get_by_id", AsyncMock(
+                side_effect=RuntimeError("fixture-private-error"),
+            ))
+            await chat_service.run_session(store, child, bus=bus)
+        expected_error = "子任务初始化失败（RuntimeError）"
     elif finish_timing in {"after_park", "ask_before_final"}:
         await chat_service.run_session(store, child, bus=bus)
 
@@ -474,8 +497,8 @@ async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_bac
     assert resumed.trigger.kind == "tasks"
     assert resumed.turn.id == parent.turn.id
     task = resumed.delegate_tasks[task_id]
-    expected_result = "工具审批已超时" if finish_timing == "approval_timeout" else "子任务完成"
-    assert task.status == ("failed" if finish_timing == "approval_timeout" else "completed")
+    expected_result = expected_error or "子任务完成"
+    assert task.status == ("failed" if expected_error else "completed")
     assert expected_result in (task.error or task.result or "")
     assert not resumed.approval_routes
     await chat_service.run_session(store, resumed, bus=bus)
@@ -501,6 +524,7 @@ async def test_parent_resumes_same_turn_with_child_result(monkeypatch, redis_bac
     assert parent_hints[0] == [] and len(parent_hints) == (3 if finish_timing == "ask_before_final" else 2)
     hint, = parent_hints[-1]
     assert expected_result in hint
+    assert "fixture-private-error" not in hint
     events = await store.read_events(parent_key, 0, 100)
     assert [event.data["delta"] for event in events if event.name == "TEXT_BLOCK_DELTA"] == ["已综合子任务结果"]
     assert [event.name for event in events if event.name in {"REPLY_END", "done"}] == ["REPLY_END", "done"]
@@ -632,8 +656,11 @@ async def test_steering_http_input_reaches_next_model_call(monkeypatch):
     monkeypatch.setattr(operation, "OpenAIChatModel", lambda **kwargs: SteeringFixtureModel())
     monkeypatch.setattr(
         operation.project_repository, "get_by_id",
-        AsyncMock(return_value=SimpleNamespace(environment_type="LOCAL", profile=None)),
+        AsyncMock(return_value=SimpleNamespace(id=SESSION["project_id"], environment_type="LOCAL", profile=None)),
     )
+    monkeypatch.setattr(operation, "global_memory", lambda: "")
+    monkeypatch.setattr(operation, "load_memory_index", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(chat_service, "schedule_reflection", lambda *_args: None)
     monkeypatch.setattr(session_repository, "upsert_session", AsyncMock())
     monkeypatch.setattr(session_repository, "touch_session", AsyncMock())
     monkeypatch.setattr(session_service, "load_session_state", AsyncMock(return_value=None))
